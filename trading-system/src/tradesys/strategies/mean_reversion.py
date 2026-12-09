@@ -62,6 +62,10 @@ class MeanReversionStrategy(Strategy):
         p = self.params
         return max(p.lookback, 3 * p.rsi_period, 3 * p.atr_period) + 5
 
+    def min_history_bars(self) -> int:
+        # The time stop counts the bars since the position opened, so they must all be kept.
+        return max(self.warmup_bars(), self.params.max_hold_bars + 1)
+
     def _state(self, symbol: str) -> _State:
         state = self._states.get(symbol)
         if state is None:
@@ -71,52 +75,64 @@ class MeanReversionStrategy(Strategy):
             )
         return state
 
+    def reset(self) -> None:
+        super().reset()
+        self._states.clear()
+
+    @staticmethod
+    def _advance(st: _State, bar: Bar) -> tuple[float | None, float | None]:
+        st.band.update(bar.close)
+        return st.rsi.update(bar.close), st.atr.update(bar)
+
+    def prime(self, bar: Bar) -> None:
+        self._advance(self._state(bar.symbol), bar)
+
     def on_bar(
         self, event: MarketEvent, bar: Bar, regime: RegimeState, ctx: StrategyContext
     ) -> list[TradeIntent]:
         st = self._state(bar.symbol)
-        st.band.update(bar.close)
-        rsi = st.rsi.update(bar.close)
-        atr = st.atr.update(bar)
+        rsi, atr = self._advance(st, bar)
         mean = st.band.mean
         z = st.band.zscore(bar.close)
-        if mean is None or z is None or rsi is None or atr is None or atr <= 0.0:
-            return []
         p = self.params
         pos = ctx.position
+
+        if pos is not None and pos.qty != 0:
+            # The clock and the regime do not wait for the statistics: in a market that has gone
+            # flat the z-score is undefined, and that is no reason to sit in an overdue trade.
+            if len(bars_since(ctx, pos.opened_ts)) >= p.max_hold_bars:
+                return [self.exit(event, bar, pos, "time stop")]
+            if regime.regime in _TRENDS and regime.trend_direction == -pos.direction:
+                return [self.exit(event, bar, pos, "regime turned into a trend against the position")]
+            if z is not None and ((pos.is_long and z >= -p.exit_z) or (pos.is_short and z <= p.exit_z)):
+                return [self.exit(event, bar, pos, "reverted to the mean")]
+            return []
+
+        if mean is None or z is None or rsi is None or atr is None or atr <= 0.0:
+            return []
         meta = {"z": z, "rsi": rsi, "atr": atr, "mean": mean}
-
-        if pos is None or pos.qty == 0:
-            if not self.may_enter(regime, ctx):
-                return []
-            if z <= -p.entry_z and rsi <= p.rsi_oversold:
-                side, stop = Side.BUY, bar.close - p.stop_atr_mult * atr
-            elif z >= p.entry_z and rsi >= p.rsi_overbought:
-                side, stop = Side.SELL, bar.close + p.stop_atr_mult * atr
-            else:
-                return []
-            if abs(mean - bar.close) < p.min_reward_atr * atr:
-                return []
-            limit = p.entry_order == "limit"
-            return [
-                self.entry(
-                    event,
-                    bar,
-                    side,
-                    stop_loss=stop,
-                    take_profit=mean,
-                    order_type=OrderType.LIMIT if limit else OrderType.MARKET,
-                    entry_price=bar.close if limit else None,
-                    ttl_s=p.limit_ttl_bars * bar.timeframe.seconds if limit else None,
-                    reason=f"z-score {z:.2f} with rsi {rsi:.0f}",
-                    meta=meta,
-                )
-            ]
-
-        if len(bars_since(ctx, pos.opened_ts)) >= p.max_hold_bars:
-            return [self.exit(event, bar, pos, "time stop")]
-        if regime.regime in _TRENDS and regime.trend_direction == -pos.direction:
-            return [self.exit(event, bar, pos, "regime turned into a trend against the position")]
-        if (pos.is_long and z >= -p.exit_z) or (pos.is_short and z <= p.exit_z):
-            return [self.exit(event, bar, pos, "reverted to the mean")]
-        return []
+        if not self.may_enter(regime, ctx):
+            return []
+        if z <= -p.entry_z and rsi <= p.rsi_oversold:
+            side, stop = Side.BUY, bar.close - p.stop_atr_mult * atr
+        elif z >= p.entry_z and rsi >= p.rsi_overbought:
+            side, stop = Side.SELL, bar.close + p.stop_atr_mult * atr
+        else:
+            return []
+        if abs(mean - bar.close) < p.min_reward_atr * atr:
+            return []
+        limit = p.entry_order == "limit"
+        return [
+            self.entry(
+                event,
+                bar,
+                side,
+                stop_loss=stop,
+                take_profit=mean,
+                order_type=OrderType.LIMIT if limit else OrderType.MARKET,
+                entry_price=bar.close if limit else None,
+                ttl_s=p.limit_ttl_bars * bar.timeframe.seconds if limit else None,
+                reason=f"z-score {z:.2f} with rsi {rsi:.0f}",
+                meta=meta,
+            )
+        ]

@@ -68,7 +68,7 @@ from tradesys.risk.engine import StrategyProfile
 from tradesys.risk.halts import HaltRegistry
 from tradesys.risk.health import HealthTransition, StrategyHealthMonitor
 from tradesys.strategies.base import PositionView, Strategy, StrategyContext
-from tradesys.strategies.registry import create_strategy, parse_params
+from tradesys.strategies.registry import check_history, create_strategy, parse_params
 
 log = logging.getLogger("tradesys.engine")
 
@@ -165,6 +165,7 @@ class TradingEngine:
         self.profiles: dict[str, StrategyProfile] = {}
         for cfg in sorted(config.enabled_strategies(), key=lambda s: s.id):
             strategy = create_strategy(cfg)
+            check_history(strategy, config.data.history_bars)
             self.strategies[cfg.id] = strategy
             self.profiles[cfg.id] = build_profile(cfg, strategy)
         self._routes: dict[tuple[str, Timeframe], list[Strategy]] = {}
@@ -499,6 +500,7 @@ class TradingEngine:
             calendar=self.calendar,
             is_warmup=warmup,
             history=partial(self.market.series_or_none, symbol),
+            last_entry_ts=book.oms.last_entry_ts(sid, symbol),
         )
         regime = self.market.regime(symbol, profile.regime_timeframe) or RegimeState(
             symbol, profile.regime_timeframe, bar.close_ts, Regime.UNKNOWN, reason="no regime yet"
@@ -793,6 +795,8 @@ class TradingEngine:
         try:
             # Validate everything before touching anything: a reload applies whole or not at all.
             params = {sid: parse_params(by_id[sid]) for sid in self.strategies}
+            for sid in self.strategies:
+                check_history(create_strategy(by_id[sid]), new.data.history_bars)
             news = NewsCalendar.load(new.news)
         except ConfigError as exc:
             self._journal.append("CONFIG_RELOAD", {"applied": False, "detail": str(exc), "source": source})
@@ -802,6 +806,9 @@ class TradingEngine:
         self.config = new
         self.policy_version = config_hash(new)
         self.calendar.news = news
+        retune = getattr(self._notifier, "update_config", None)
+        if callable(retune):
+            retune(new.alerts)
         self.health.update_config(new.risk.health)
         self.correlation.update_config(new.risk.correlation)
         for sid, strategy in self.strategies.items():

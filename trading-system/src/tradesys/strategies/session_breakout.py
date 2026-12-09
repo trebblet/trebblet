@@ -10,9 +10,9 @@ into the next day's range.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Literal, Self
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
@@ -46,7 +46,11 @@ class SessionBreakoutParams(StrategyParams):
     @field_validator("tz")
     @classmethod
     def _v_tz(cls, value: str) -> str:
-        ZoneInfo(value)
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            # ZoneInfoNotFoundError is a KeyError, which validation would not report as a bad value.
+            raise ValueError(f"unknown time zone {value!r}") from exc
         return value
 
     @field_validator("range_start", "range_end", "entry_end", "flat_time")
@@ -103,10 +107,13 @@ class SessionBreakoutStrategy(Strategy):
             state = self._states[symbol] = _State(ATR(self.params.atr_period))
         return state
 
-    def on_bar(
-        self, event: MarketEvent, bar: Bar, regime: RegimeState, ctx: StrategyContext
-    ) -> list[TradeIntent]:
-        st = self._state(bar.symbol)
+    def reset(self) -> None:
+        super().reset()
+        self._states.clear()
+        self._tz = ZoneInfo(self.params.tz)
+
+    def _advance(self, st: _State, bar: Bar) -> tuple[float | None, int, int, bool]:
+        """Update the ATR and the day's range; returns (atr, open minute, close minute, in range)."""
         atr = st.atr.update(bar)
         p = self.params
         local_open = bar.open_ts.astimezone(self._tz)
@@ -117,18 +124,41 @@ class SessionBreakoutStrategy(Strategy):
             st.attempted = False
         open_min = local_open.hour * 60 + local_open.minute
         close_min = open_min + bar.timeframe.seconds // 60
-        range_start, range_end = _minutes(p.range_start), _minutes(p.range_end)
-
-        if open_min >= range_start and close_min <= range_end:
+        in_range = open_min >= _minutes(p.range_start) and close_min <= _minutes(p.range_end)
+        if in_range:
             st.high = bar.high if st.high is None else max(st.high, bar.high)
             st.low = bar.low if st.low is None else min(st.low, bar.low)
             st.range_bars += 1
-            return []
+        return atr, open_min, close_min, in_range
+
+    def prime(self, bar: Bar) -> None:
+        self._advance(self._state(bar.symbol), bar)
+
+    def _local_day(self, ts: datetime | None) -> date | None:
+        return None if ts is None else ts.astimezone(self._tz).date()
+
+    def on_bar(
+        self, event: MarketEvent, bar: Bar, regime: RegimeState, ctx: StrategyContext
+    ) -> list[TradeIntent]:
+        st = self._state(bar.symbol)
+        atr, open_min, close_min, in_range = self._advance(st, bar)
+        p = self.params
+        range_start, range_end = _minutes(p.range_start), _minutes(p.range_end)
+        # One attempt per symbol and day, and that has to survive a restart: an entry order
+        # recorded today, or a position opened today, is today's attempt.
+        if self._local_day(ctx.last_entry_ts) == st.day:
+            st.attempted = True
 
         pos = ctx.position
         if pos is not None and pos.qty != 0:
-            if close_min >= _minutes(p.flat_time) or open_min < range_start:
+            opened = self._local_day(pos.opened_ts)
+            if opened == st.day:
+                st.attempted = True
+            carried_over = opened is not None and st.day is not None and opened < st.day
+            if carried_over or close_min >= _minutes(p.flat_time) or open_min < range_start:
                 return [self.exit(event, bar, pos, "session time exit")]
+            return []
+        if in_range:
             return []
 
         expected = (range_end - range_start) * 60 // bar.timeframe.seconds

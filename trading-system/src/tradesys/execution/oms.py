@@ -153,6 +153,8 @@ class OrderManager:
         self._tp_failed: dict[PositionKey, Decimal] = {}
         self._cancel_reason: dict[str, str] = {}
         self._cursor: str | None = None
+        #: Creation time of each strategy's latest entry order per symbol (loaded lazily).
+        self._last_entry: dict[PositionKey, datetime] | None = None
 
     # ------------------------------------------------------------------
     # queries
@@ -184,6 +186,12 @@ class OrderManager:
 
     def has_working_entry(self, strategy_id: str, symbol: str) -> bool:
         return any(o.role is OrderRole.ENTRY for o in self.orders_for(strategy_id, symbol))
+
+    def last_entry_ts(self, strategy_id: str, symbol: str) -> datetime | None:
+        """When the strategy last had an entry order created in ``symbol``, restarts included."""
+        if self._last_entry is None:
+            self._last_entry = self._store.last_entry_orders(self.book)
+        return self._last_entry.get((strategy_id, symbol))
 
     def exit_working(self, strategy_id: str, symbol: str) -> bool:
         return any(
@@ -382,6 +390,8 @@ class OrderManager:
             return self.get_order(order.order_id)
         self._journal.append("ORDER", {"from": None, "reason": "created", "order": order})
         self._orders[order.order_id] = order
+        if order.role is OrderRole.ENTRY and self._last_entry is not None:
+            self._last_entry[(order.strategy_id, order.symbol)] = order.created_ts
         self._listener.on_order_update(order, None, "created")
         await self._submit(order)
         return order

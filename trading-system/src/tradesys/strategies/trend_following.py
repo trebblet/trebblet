@@ -76,15 +76,24 @@ class TrendFollowingStrategy(Strategy):
             )
         return state
 
+    def reset(self) -> None:
+        super().reset()
+        self._states.clear()
+
+    @staticmethod
+    def _advance(st: _State, bar: Bar) -> tuple[float | None, float | None, float | None]:
+        st.entry_ch.update(bar)
+        st.exit_ch.update(bar)
+        return st.fast.update(bar.close), st.slow.update(bar.close), st.atr.update(bar)
+
+    def prime(self, bar: Bar) -> None:
+        self._advance(self._state(bar.symbol), bar)
+
     def on_bar(
         self, event: MarketEvent, bar: Bar, regime: RegimeState, ctx: StrategyContext
     ) -> list[TradeIntent]:
         st = self._state(bar.symbol)
-        st.entry_ch.update(bar)
-        st.exit_ch.update(bar)
-        fast = st.fast.update(bar.close)
-        slow = st.slow.update(bar.close)
-        atr = st.atr.update(bar)
+        fast, slow, atr = self._advance(st, bar)
         upper, lower = st.entry_ch.upper, st.entry_ch.lower
         exit_upper, exit_lower = st.exit_ch.upper, st.exit_ch.lower
         if (

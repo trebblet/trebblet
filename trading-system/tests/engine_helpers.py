@@ -174,6 +174,7 @@ class EngineRig:
         history: list[Bar] | None = None,
         prices: dict[str, float] | None = None,
         t: datetime | None = None,
+        notifier: CollectingNotifier | None = None,
     ) -> None:
         def build(raw: dict[str, Any]) -> None:
             scripted_config(raw)
@@ -189,7 +190,7 @@ class EngineRig:
         self.clock = clock or SimClock(T0 - timedelta(hours=1))
         self.store = store or Store(":memory:", durable=False)
         self.journal = MemoryJournal(self.clock, keep=True)
-        self.notifier = CollectingNotifier()
+        self.notifier = notifier or CollectingNotifier()
         self.engine = TradingEngine(
             self.config,
             clock=self.clock,

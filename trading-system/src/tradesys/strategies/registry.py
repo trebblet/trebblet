@@ -46,6 +46,24 @@ def parse_params(cfg: StrategyConfig) -> StrategyParams:
     except ValidationError as exc:
         problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
         raise ConfigError(f"strategy {cfg.id}: invalid params: {problems}") from exc
+    except Exception as exc:
+        # A validator that raises something pydantic does not translate is still a bad parameter.
+        raise ConfigError(f"strategy {cfg.id}: invalid params: {type(exc).__name__}: {exc}") from exc
+
+
+def check_history(strategy: Strategy, history_bars: int) -> None:
+    """Refuse a strategy that looks further back than the engine keeps bars for."""
+    need = strategy.min_history_bars()
+    if need > history_bars:
+        raise ConfigError(
+            f"strategy {strategy.strategy_id} looks back over {need} closed {strategy.timeframe.value} "
+            f"bars, but data.history_bars keeps only {history_bars}"
+        )
+
+
+def validate_strategy(cfg: StrategyConfig, history_bars: int) -> None:
+    """Everything about a strategy entry that only its class can judge.  Raises ConfigError."""
+    check_history(create_strategy(cfg), history_bars)
 
 
 def create_strategy(cfg: StrategyConfig) -> Strategy:

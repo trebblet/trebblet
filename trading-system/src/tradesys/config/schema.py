@@ -11,14 +11,16 @@ holds a credential.
 
 from __future__ import annotations
 
+import math
 import re
 import zoneinfo
-from datetime import date, datetime, time
+from collections.abc import Callable
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from tradesys.core.instruments import AssetClass, FxRates, Instrument
 from tradesys.core.types import Regime, RolloutStage, Severity, StrategyMode, Timeframe
@@ -27,6 +29,18 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 _SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,10}_[A-Z]{3}$")
 _ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def _largest_accepted(ceiling: float, accepts: Callable[[float], bool]) -> str:
+    """The largest number of at most four decimals that ``accepts`` agrees with, written out.
+
+    Used for the remedies named in error messages: a number an operator copies from a
+    message into the file has to be one the same rule then lets through.
+    """
+    steps = math.floor(ceiling * 10_000.0 + 1e-6)
+    while steps > 0 and not accepts(steps / 10_000.0):
+        steps -= 1
+    return f"{steps / 10_000.0:.4f}".rstrip("0").rstrip(".")
 
 
 class _Model(BaseModel):
@@ -216,6 +230,12 @@ class FeedConfig(_Model):
     _v_account = field_validator("account_id_env")(_check_env_name)
     _v_token = field_validator("token_env")(_check_env_name)
 
+    @field_validator("start")
+    @classmethod
+    def _v_start(cls, value: datetime | None) -> datetime | None:
+        # The same instant written with another offset is the same setting.
+        return value.astimezone(UTC) if value is not None and value.tzinfo is not None else value
+
     @property
     def quote_spacing_s(self) -> float:
         """Market seconds between two quotes of one symbol, as this feed delivers them."""
@@ -367,6 +387,9 @@ class NewsConfig(_Model):
 # ---------------------------------------------------------------------------
 
 
+_NO_TRADE_REGIMES = frozenset({Regime.CHOP_NO_TRADE, Regime.NEWS_BLACKOUT, Regime.UNKNOWN})
+
+
 class CooldownConfig(_Model):
     bars_after_stop: int = Field(default=0, ge=0)
     seconds_after_stop: int = Field(default=0, ge=0)
@@ -410,6 +433,16 @@ class StrategyConfig(_Model):
     def _v_symbols(cls, value: dict[str, float]) -> dict[str, float]:
         if not value:
             raise ValueError("a strategy needs at least one symbol")
+        return value
+
+    @field_validator("allowed_regimes")
+    @classmethod
+    def _v_regimes(cls, value: list[Regime] | None) -> list[Regime] | None:
+        refused = sorted(r.value for r in value or [] if r in _NO_TRADE_REGIMES)
+        if refused:
+            raise ValueError(
+                f"{', '.join(refused)} cannot be allowed: these regimes mean that nothing may be opened"
+            )
         return value
 
 
@@ -565,6 +598,17 @@ class RiskConfig(_Model):
     #: closes every position.  Honoured at start-up and on hot reload.  Setting it back to
     #: "off" does not resume trading by itself: that always takes an explicit resume.
     kill_switch: Literal["off", "halt", "flatten"] = "off"
+
+    @field_validator("kill_switch", mode="before")
+    @classmethod
+    def _v_kill_switch(cls, value: Any) -> Any:
+        # YAML turns an unquoted off / no / false into a boolean.  "Off" is unambiguous; "on" is
+        # not (halt or flatten?), so it is refused rather than guessed.
+        if value is False:
+            return "off"
+        if value is True:
+            raise ValueError("write 'halt' or 'flatten': a bare on / yes / true does not say which")
+        return value
 
     @model_validator(mode="after")
     def _v_consistency(self) -> Self:
@@ -837,6 +881,22 @@ class RolloutConfig(_Model):
     guarded: GuardedStageConfig = GuardedStageConfig()
     gates: dict[GateName, GateConfig] = Field(default_factory=_default_gates)
 
+    @field_validator("gates", mode="before")
+    @classmethod
+    def _v_gates(cls, value: Any) -> Any:
+        """A file that tunes one number of one gate keeps the defaults of everything else."""
+        if not isinstance(value, dict):
+            return value
+        merged: dict[Any, Any] = {name: gate.model_dump() for name, gate in _default_gates().items()}
+        for name, gate in value.items():
+            if isinstance(gate, GateConfig):
+                merged[name] = gate
+            elif isinstance(gate, dict) and isinstance(merged.get(name), dict):
+                merged[name] = {**merged[name], **gate}
+            else:
+                merged[name] = gate
+        return merged
+
 
 # ---------------------------------------------------------------------------
 # root
@@ -861,6 +921,20 @@ class AppConfig(_Model):
     persistence: PersistenceConfig = PersistenceConfig()
     backtest: BacktestConfig = BacktestConfig()
     rollout: RolloutConfig = RolloutConfig()
+
+    #: Directory the relative paths of this configuration were resolved against.  It records
+    #: where the file lives, not what it says, and is therefore left out of the fingerprint.
+    _anchor: Path | None = PrivateAttr(default=None)
+    #: Dotted names of the path settings that were written relative to that directory.
+    _anchored: frozenset[str] = PrivateAttr(default=frozenset())
+
+    @property
+    def anchor(self) -> Path | None:
+        return self._anchor
+
+    @property
+    def anchored(self) -> frozenset[str]:
+        return self._anchored
 
     @model_validator(mode="after")
     def _v_cross(self) -> Self:
@@ -909,27 +983,47 @@ class AppConfig(_Model):
             if total > 1.0 + 1e-9:
                 errors.append(f"capital weights of enabled {mode.value} strategies sum to {total:.3f} > 1")
 
-        if self.data.feed.type != "oanda":
-            for mode in self.active_modes():
-                book = self.books.get(mode)
-                if book is not None and book.venue.type != "paper":
-                    errors.append(
-                        f"books.{mode.value} points at a real venue but data.feed.type is "
-                        f"{self.data.feed.type!r}: real orders may only be driven by the venue's own prices"
-                    )
-        spacing_ms = self.data.feed.quote_spacing_s * 1000.0
+        feed = self.data.feed
+        for mode in self.active_modes():
+            book = self.books.get(mode)
+            if book is None or book.venue.type == "paper":
+                continue
+            if feed.type != "oanda":
+                errors.append(
+                    f"books.{mode.value} points at a real venue but data.feed.type is "
+                    f"{feed.type!r}: real orders may only be driven by the venue's own prices"
+                )
+            elif book.venue.environment == "live" and feed.environment != "live":
+                errors.append(
+                    f"books.{mode.value} trades a live account but data.feed.environment is "
+                    f"{feed.environment!r}: real money may only be driven by the live venue's own prices"
+                )
+        # A quote is as old as the gap to the next one by the time it is replaced, so the gap
+        # has to fit inside the freshness limits twice over or entries get refused as stale.
         freshness = min(self.risk.filters.max_quote_age_ms, self.data.guard.max_feed_age_ms)
-        if spacing_ms * 2.0 > freshness:
-            hint = (
-                f"lower data.feed.speed to {int(freshness / 2000.0 * PACED_QUOTES_PER_REAL_SECOND)} or less"
-                if spacing_ms > self.data.feed.quote_poll_interval_s * 1000.0
-                else "poll more often"
+        widest_s = freshness / 2000.0
+
+        def poll_fits(interval_s: float) -> bool:
+            return interval_s <= widest_s
+
+        def speed_fits(speed: float) -> bool:
+            return speed / PACED_QUOTES_PER_REAL_SECOND <= widest_s
+
+        fixes: list[str] = []
+        if not poll_fits(feed.quote_poll_interval_s):
+            fixes.append(
+                f"set data.feed.quote_poll_interval_s to {_largest_accepted(widest_s, poll_fits)} or less"
             )
+        if feed.type != "oanda" and not speed_fits(feed.speed):
+            ceiling = _largest_accepted(widest_s * PACED_QUOTES_PER_REAL_SECOND, speed_fits)
+            fixes.append(f"lower data.feed.speed to {ceiling} or less")
+        if fixes:
             errors.append(
-                f"the feed delivers a quote every {spacing_ms / 1000.0:g} market seconds, too sparse for "
-                f"the {freshness} ms freshness limits (risk.filters.max_quote_age_ms, "
-                f"data.guard.max_feed_age_ms): entries would be refused as stale. Either {hint}, or raise "
-                "both limits for this run"
+                f"the feed delivers a quote every {feed.quote_spacing_s:g} market seconds, and twice that "
+                f"does not fit inside the {freshness} ms freshness limits (risk.filters.max_quote_age_ms, "
+                f"data.guard.max_feed_age_ms): entries would be refused as stale. Either "
+                f"{' and '.join(fixes)}, or raise both limits to at least "
+                f"{math.ceil(feed.quote_spacing_s * 2000.0 - 1e-6)} ms for this run"
             )
         if self.risk.correlation.enabled and self.risk.correlation.timeframe not in active:
             errors.append("risk.correlation.timeframe is not produced by data")

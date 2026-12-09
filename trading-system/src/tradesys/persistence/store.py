@@ -370,6 +370,15 @@ class Store:
         ).fetchall()
         return [decode(Order, json.loads(r["payload"])) for r in rows]
 
+    def last_entry_orders(self, book: str) -> dict[tuple[str, str], datetime]:
+        """(strategy, symbol) -> creation time of its most recent entry order."""
+        rows = self._exec(
+            "SELECT strategy_id, symbol, MAX(created_ts) AS ts FROM orders "
+            "WHERE book=? AND role='ENTRY' GROUP BY strategy_id, symbol",
+            (book,),
+        ).fetchall()
+        return {(r["strategy_id"], r["symbol"]): parse_ts(r["ts"]) for r in rows}
+
     def recent_orders(self, book: str, limit: int = 50) -> list[Order]:
         rows = self._exec(
             "SELECT payload FROM orders WHERE book=? ORDER BY updated_ts DESC, order_id LIMIT ?",

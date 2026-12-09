@@ -328,6 +328,10 @@ class AlertDispatcher:
     def sinks(self) -> list[AlertSink]:
         return self._sinks
 
+    def update_config(self, cfg: AlertsConfig) -> None:
+        """Adopt new de-duplication, rate and queue limits.  The sinks are fixed at start-up."""
+        self._cfg = cfg
+
     def notify(self, alert: Alert) -> None:
         try:
             self._enqueue(alert)

@@ -25,6 +25,7 @@ from tests.engine_helpers import (
     sell,
 )
 from tests.helpers import T0
+from tradesys.config.schema import AlertsConfig
 from tradesys.core.errors import BrokerRejectError, ConfigError, TransientBrokerError
 from tradesys.core.serde import dumps
 from tradesys.core.types import (
@@ -53,7 +54,9 @@ from tradesys.engine.engine import (
     strategy_error_key,
 )
 from tradesys.execution.oms import unprotected_key
+from tradesys.ops.alerts import CollectingNotifier
 from tradesys.risk.breakers import daily_loss_key, drawdown_key
+from tradesys.strategies.base import StrategyContext
 
 S = OrderStatus
 
@@ -628,6 +631,108 @@ async def test_reload_can_disable_a_strategy_which_keeps_managing_its_position(t
     assert pos is not None and pos.stop_loss == Decimal("1.09700")  # it may still tighten its stop
     await rig.steps(2)
     assert rig.paper.is_flat  # and close its position
+
+
+class TunableNotifier(CollectingNotifier):
+    """A notifier whose limits can be changed while it runs, as the real dispatcher's can."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.limits: list[AlertsConfig] = []
+
+    def update_config(self, cfg: AlertsConfig) -> None:
+        self.limits.append(cfg)
+
+
+async def test_reload_hands_new_alert_limits_to_the_notifier_but_not_new_sinks(tmp_path: Path) -> None:
+    notifier = TunableNotifier()
+    rig = await EngineRig(notifier=notifier).start()
+    raw = rig.raw
+    raw["alerts"] = {"max_per_minute": 5, "dedup_window_s": 10.0}
+    plan = rig.engine.reload(write(tmp_path / "config.yaml", raw), source="test")
+    assert plan.applicable and plan.loosened == ()
+    assert [(c.max_per_minute, c.dedup_window_s) for c in notifier.limits] == [(5, 10.0)]
+
+    # The sinks are built once, at start-up: saying "reloaded" would be a lie.
+    raw["alerts"]["sinks"] = [{"type": "log", "min_severity": "error"}]
+    plan = rig.engine.reload(write(tmp_path / "config.yaml", raw), source="test")
+    assert not plan.applicable
+    assert "alerts.sinks (read only when the engine starts)" in plan.blocked
+    assert len(notifier.limits) == 1 and rig.engine.config.alerts.sinks[0].min_severity is Severity.INFO
+
+
+def mean_reverting_alpha(raw: dict[str, Any]) -> None:
+    raw["strategies"][0]["type"] = "mean_reversion"
+
+
+async def test_reloaded_strategy_parameters_rebuild_the_indicators_from_history(tmp_path: Path) -> None:
+    rig = await EngineRig(mean_reverting_alpha).start(warm=120)
+    await rig.steps(2)
+    strategy = rig.engine.strategies["alpha"]
+    assert strategy.primed("EUR_USD") and strategy.primed("GBP_USD")
+
+    raw = rig.raw
+    raw["strategies"][0]["params"] = {"lookback": 20, "rsi_period": 7}
+    plan = rig.engine.reload(write(tmp_path / "config.yaml", raw), source="test")
+    assert plan.applicable and plan.changed == ("strategies.alpha.params",)
+    assert strategy.params.lookback == 20  # type: ignore[attr-defined]
+    # Nothing computed with the old windows is kept ...
+    assert not strategy.primed("EUR_USD")
+    # ... and the bars already in memory warm the new ones up on the very next close.
+    await rig.step()
+    assert strategy.primed("EUR_USD") and strategy.primed("GBP_USD")
+
+
+async def test_reload_refuses_parameters_that_look_back_further_than_the_history_kept(
+    tmp_path: Path,
+) -> None:
+    rig = await EngineRig(mean_reverting_alpha).start()
+    raw = yaml.safe_load(yaml.safe_dump(rig.raw))
+    raw["strategies"][0]["params"] = {"max_hold_bars": 600}
+    raw["risk"]["sizing"] = {"risk_per_trade_pct": 0.9}
+    plan = rig.engine.reload(write(tmp_path / "config.yaml", raw), source="test")
+    assert not plan.applicable and "data.history_bars keeps only 500" in plan.error
+    assert rig.engine.config.risk.sizing.risk_per_trade_pct == 0.5
+    assert rig.engine.strategies["alpha"].params.max_hold_bars == 48  # type: ignore[attr-defined]
+
+
+def test_a_strategy_that_looks_back_further_than_the_history_kept_cannot_be_started() -> None:
+    """A time stop 600 bars out can never fire when only 500 bars are kept."""
+
+    def greedy(raw: dict[str, Any]) -> None:
+        raw["strategies"][0].update(type="mean_reversion", params={"max_hold_bars": 600})
+
+    with pytest.raises(ConfigError, match=r"alpha looks back over 601 closed M5 bars"):
+        EngineRig(greedy)
+
+
+async def test_the_time_of_the_last_entry_order_reaches_the_strategy_and_survives_a_restart() -> None:
+    def context(symbol: str = "EUR_USD") -> StrategyContext:
+        return [ctx for bar, _regime, ctx in Scripted.seen["alpha"] if bar.symbol == symbol][-1]
+
+    rig = await EngineRig().start()
+    await rig.step()
+    assert rig.paper.oms.last_entry_ts("alpha", "EUR_USD") is None and context().last_entry_ts is None
+
+    await open_position(rig)
+    stamp = rig.paper.oms.last_entry_ts("alpha", "EUR_USD")
+    (entry,) = [o for o in rig.store.recent_orders("paper") if o.role is OrderRole.ENTRY]
+    assert stamp is not None and stamp == entry.created_ts
+    assert context().last_entry_ts == stamp
+    # It is kept per strategy, per symbol and per book.
+    assert context("GBP_USD").last_entry_ts is None
+    assert rig.paper.oms.last_entry_ts("beta", "EUR_USD") is None
+    assert rig.shadow.oms.last_entry_ts("alpha", "EUR_USD") is None
+
+    rig.plan("alpha", "EUR_USD", close_position())
+    await rig.steps(2)
+    assert rig.paper.is_flat
+
+    # The trade is over and the process restarts: the order record still says when it was entered.
+    again = await rig.restarted().start()
+    assert again.paper.oms.last_entry_ts("alpha", "EUR_USD") == stamp
+    await again.step()
+    assert context().last_entry_ts == stamp and context().position is None
 
 
 # ---------------------------------------------------------------------------

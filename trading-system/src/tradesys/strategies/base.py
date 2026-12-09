@@ -83,6 +83,9 @@ class StrategyContext:
     is_warmup: bool
     #: Closed-bar history of another timeframe for the same symbol.
     history: Callable[[Timeframe], BarSeries | None]
+    #: When this strategy's latest entry order in the symbol was created, if it ever had one.
+    #: It comes from the order records, so it is still known after a restart.
+    last_entry_ts: datetime | None = None
 
     @property
     def flat(self) -> bool:
@@ -118,6 +121,8 @@ class Strategy(ABC):
         self.allowed_sessions: frozenset[str] | None = (
             allowed_sessions if allowed_sessions is not None else self.default_allowed_sessions
         )
+        #: Closed bars each symbol's state has absorbed; a symbol is absent until its first bar.
+        self._absorbed: dict[str, int] = {}
 
     # -- contract -----------------------------------------------------------
 
@@ -128,6 +133,30 @@ class Strategy(ABC):
     def required_history(self) -> Mapping[Timeframe, int]:
         """Closed bars needed per timeframe (override for multi-timeframe strategies)."""
         return {self.timeframe: self.warmup_bars()}
+
+    def min_history_bars(self) -> int:
+        """Closed bars of its own timeframe the strategy must be able to look back over.
+
+        The engine refuses a configuration whose ``data.history_bars`` is smaller:
+        a rule that needs more history than is kept would silently never fire.
+        """
+        return self.warmup_bars()
+
+    def prime(self, bar: Bar) -> None:  # noqa: B027 - optional hook, a no-op by default
+        """Absorb one historical bar into the indicator state without proposing anything.
+
+        Called for the bars already in the history when a symbol's state has to be
+        (re)built, which happens after a parameter change.  Strategies that keep
+        state derived from bars override this together with :meth:`reset`.
+        """
+
+    def reset(self) -> None:
+        """Forget everything derived from bars; it is rebuilt from history on the next bar."""
+        self._absorbed.clear()
+
+    def primed(self, symbol: str) -> bool:
+        """Whether ``symbol`` has enough closed bars behind it for an entry to be proposed."""
+        return self._absorbed.get(symbol, 0) >= self.warmup_bars()
 
     @abstractmethod
     def on_bar(
@@ -144,16 +173,37 @@ class Strategy(ABC):
         Quotes and forming bars are ignored here by construction, which rules
         out intrabar repainting; during warm-up indicators update but every
         intent is discarded.
+
+        Until a symbol has :meth:`warmup_bars` closed bars behind it the strategy
+        may still close or protect a position, but it may not open one: an entry
+        signal from half-primed indicators is not a signal.
         """
         bar = event.bar
         if event.kind is not EventKind.BAR_CLOSED or bar is None or bar.timeframe is not self.timeframe:
             return []
+        absorbed = self._absorbed.get(bar.symbol)
+        if absorbed is None:
+            # First bar of this symbol since start-up or a parameter change: rebuild from history.
+            absorbed = 0
+            for past in context.bars:
+                if past.close_ts >= bar.close_ts:
+                    break
+                self.prime(past)
+                absorbed += 1
+        absorbed += 1
+        self._absorbed[bar.symbol] = absorbed
         intents = self.on_bar(event, bar, regime_state, context)
-        return [] if context.is_warmup else intents
+        if context.is_warmup:
+            return []
+        if absorbed < self.warmup_bars():
+            return [intent for intent in intents if intent.intent_type is not IntentType.ENTRY]
+        return intents
 
     def update_params(self, params: StrategyParams) -> None:
-        """Hot-reload hook.  Indicator windows keep their state; override if needed."""
-        self.params = params
+        """Hot-reload hook: adopt ``params`` and rebuild indicator state from the bar history."""
+        if params != self.params:
+            self.params = params
+            self.reset()
 
     # -- gating helpers -----------------------------------------------------
 

@@ -19,6 +19,11 @@ _TRADING_SECONDS_PER_YEAR = 260 * 24 * 3600
 _TRENDS = (Regime.TREND_HIGH_VOL, Regime.TREND_LOW_VOL)
 
 
+def _structure(regime: Regime | None) -> Regime | None:
+    """The two trend labels are one structure; they differ only in how volatile the trend is."""
+    return Regime.TREND_LOW_VOL if regime in _TRENDS else regime
+
+
 class RegimeClassifier:
     """Regime of one symbol on one timeframe.  Update once per closed bar."""
 
@@ -55,15 +60,18 @@ class RegimeClassifier:
         trend = Regime.TREND_HIGH_VOL if rank >= cfg.high_vol_percentile else Regime.TREND_LOW_VOL
         if adx >= cfg.trend_adx_enter:
             return trend, f"adx {adx:.1f} >= {cfg.trend_adx_enter:g}"
-        if adx <= cfg.trend_adx_exit:
-            if rank <= cfg.dead_vol_percentile:
-                return Regime.CHOP_NO_TRADE, f"no trend and dead volatility (rank {rank:.2f})"
-            if rank >= cfg.extreme_vol_percentile:
-                return Regime.CHOP_NO_TRADE, f"no trend and extreme volatility (rank {rank:.2f})"
-            return Regime.RANGE_BOUND, f"adx {adx:.1f} <= {cfg.trend_adx_exit:g}"
         # Hysteresis band: keep the current structure rather than flip-flop.
-        if self._structural in _TRENDS:
+        in_band = adx > cfg.trend_adx_exit
+        if in_band and self._structural in _TRENDS:
             return trend, f"adx {adx:.1f} inside hysteresis band, trend retained"
+        # No trend.  Whether that is a tradeable range depends on volatility, and the band
+        # that keeps a range from flip-flopping must not keep a dead or a wild one tradeable.
+        if rank <= cfg.dead_vol_percentile:
+            return Regime.CHOP_NO_TRADE, f"no trend and dead volatility (rank {rank:.2f})"
+        if rank >= cfg.extreme_vol_percentile:
+            return Regime.CHOP_NO_TRADE, f"no trend and extreme volatility (rank {rank:.2f})"
+        if not in_band:
+            return Regime.RANGE_BOUND, f"adx {adx:.1f} <= {cfg.trend_adx_exit:g}"
         if self._structural is Regime.RANGE_BOUND:
             return Regime.RANGE_BOUND, f"adx {adx:.1f} inside hysteresis band, range retained"
         return Regime.CHOP_NO_TRADE, f"adx {adx:.1f} inside hysteresis band, no established structure"
@@ -87,11 +95,14 @@ class RegimeClassifier:
                 self._candidate = None
                 self._candidate_count = 0
             else:
-                if raw is self._candidate:
+                # A change of structure is confirmed by consecutive bars of the new structure.  A
+                # trend whose volatility label alternates is still the same trend, so the count
+                # carries on; the label adopted is the latest one.
+                if _structure(raw) is _structure(self._candidate):
                     self._candidate_count += 1
                 else:
-                    self._candidate = raw
                     self._candidate_count = 1
+                self._candidate = raw
                 if self._candidate_count >= self._cfg.confirm_bars:
                     self._structural = raw
                     self._candidate = None
