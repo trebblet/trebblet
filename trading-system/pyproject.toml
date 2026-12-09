@@ -1,0 +1,71 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tradesys"
+version = "0.1.0"
+description = "Hands-free, multi-symbol, multi-strategy trading system with a hard risk gatekeeper"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+    "pydantic>=2.6,<3",
+    "PyYAML>=6.0",
+    "aiohttp>=3.9,<4",
+    "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1"]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "mypy>=1.8",
+    "ruff>=0.4",
+    "types-PyYAML",
+]
+
+[project.scripts]
+tradesys = "tradesys.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tradesys"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q --strict-markers"
+markers = [
+    "postgres: needs a local PostgreSQL server binary (skipped when unavailable)",
+    "slow: longer end-to-end runs",
+]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+files = ["src/tradesys"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["psycopg.*"]
+ignore_missing_imports = true
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "DTZ", "PLE", "PLW"]
+ignore = [
+    "E501",    # line length is handled by the formatter
+    "SIM108",  # ternaries are not always clearer
+    "RUF012",  # pydantic models use mutable defaults safely
+    "PLW2901", # loop variable reassignment is used deliberately in parsers
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011", "DTZ"]
