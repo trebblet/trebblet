@@ -245,7 +245,7 @@ class Book:
             profile is not None and profile.guarded and self._config.rollout.guarded.alert_every_trade
         )
         if self._config.alerts.fills or guarded_alert:
-            slip = "" if slippage_pips is None else f", slippage {slippage_pips:+.2f} pips"
+            slip = "" if slippage_pips is None else f", slippage {round(slippage_pips, 2) + 0.0:+.2f} pips"
             self._notify(
                 Severity.INFO,
                 "FILL",
