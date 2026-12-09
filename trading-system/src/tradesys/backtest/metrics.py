@@ -115,23 +115,32 @@ def trade_stats(trades: Sequence[ClosedTrade]) -> TradeStats:
 
 
 def drawdown(curve: Sequence[tuple[datetime, float]]) -> tuple[float, float, float]:
-    """(max drawdown as a fraction of the peak, in currency, longest time under water in seconds)."""
+    """(max drawdown as a fraction of the peak, in currency, longest time under water in seconds).
+
+    Time under water runs from the last sample at a peak to the first sample that is back at or
+    above it - or to the end of the curve when the peak was never recovered.  A curve that never
+    falls below its running peak has spent no time under water.
+    """
     peak = -math.inf
     peak_ts: datetime | None = None
+    last_ts: datetime | None = None
+    under = False
     worst_frac = worst_abs = longest = 0.0
     for ts, equity in curve:
+        last_ts = ts
         if equity >= peak:
-            if peak_ts is not None:
+            if under and peak_ts is not None:
                 longest = max(longest, (ts - peak_ts).total_seconds())
-            peak, peak_ts = equity, ts
+            peak, peak_ts, under = equity, ts, False
             continue
+        under = True
         loss = peak - equity
         worst_abs = max(worst_abs, loss)
         if peak > 0.0:
             worst_frac = max(worst_frac, loss / peak)
-    if curve and peak_ts is not None:
+    if under and peak_ts is not None and last_ts is not None:
         # Still under water at the end: the clock keeps running until the last sample.
-        longest = max(longest, (curve[-1][0] - peak_ts).total_seconds())
+        longest = max(longest, (last_ts - peak_ts).total_seconds())
     return worst_frac, worst_abs, longest
 
 

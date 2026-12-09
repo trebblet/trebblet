@@ -48,5 +48,7 @@ def canonical_json(obj: Any) -> str:
     return json.dumps(to_jsonable(obj), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-def dumps(obj: Any) -> str:
-    return json.dumps(to_jsonable(obj), separators=(",", ":"), ensure_ascii=False)
+def dumps(obj: Any, indent: int | None = None) -> str:
+    """Compact JSON by default; pass ``indent`` for files meant to be read by people."""
+    separators = (",", ":") if indent is None else (",", ": ")
+    return json.dumps(to_jsonable(obj), separators=separators, ensure_ascii=False, indent=indent)

@@ -287,9 +287,10 @@ class BacktestRunner:
 
             for book in engine.books.values():
                 book.snapshot(clock.now())
-            result = self._collect(engine, store, journal, warmed, done, quotes, time.perf_counter() - wall)
+            runtime = time.perf_counter() - wall
+            # Stop first: the fingerprint must cover the whole journal, final record included.
             await engine.shutdown("backtest complete")
-            return result
+            return self._collect(engine, store, journal, warmed, done, quotes, runtime)
         finally:
             journal.close()
             store.close()
