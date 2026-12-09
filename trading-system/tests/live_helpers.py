@@ -160,6 +160,17 @@ class LiveHarness:
             ) from None
 
 
+async def eventually(predicate: Callable[[], bool], *, within: float = 10.0, what: str = "condition") -> None:
+    """Wait for something that is not visible through the API."""
+    deadline = asyncio.get_running_loop().time() + within
+    while True:
+        if predicate():
+            return
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError(f"{what} not reached within {within}s")
+        await asyncio.sleep(0.02)
+
+
 def positions(status: dict[str, Any], book: str = "paper") -> list[dict[str, Any]]:
     return list(status["books"][book]["positions"])
 

@@ -4,7 +4,8 @@ One task - the *core loop* - owns the engine.  Everything else (the feed pump,
 the timer, the kill-file watcher, the control API, chat commands, signals) only
 ever puts a message in the mailbox, so engine state is touched from exactly one
 place and events are handled in one total order.  No locks, no races between
-"a fill arrived" and "the operator pressed flatten".
+"a fill arrived" and "the operator pressed flatten".  A feed that ends for good
+(a replay) queues its end like any other event, so nothing it delivered is lost.
 
 Two deliberate exceptions:
 
@@ -281,7 +282,10 @@ class LiveRunner:
                     self.post(item)
                     backoff = 1.0
                 if getattr(self.feed, "finite", False):
-                    self.request_stop("the feed has no more data")
+                    # Stop once everything already queued has been handled: the last bars of a
+                    # replay are data like any other.
+                    self._mail.append(("eof", None))
+                    self._wake.set()
                     return
                 detail = "the stream ended"
             except asyncio.CancelledError:
@@ -410,6 +414,8 @@ class LiveRunner:
                 await engine.on_timer()
             elif kind == "command":
                 await self._run_command(payload)
+            elif kind == "eof":
+                self.request_stop("the feed has no more data")
             self.counters[kind] += 1
             handled += 1
             if handled % _YIELD_EVERY == 0:
