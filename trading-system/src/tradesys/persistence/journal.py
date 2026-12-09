@@ -171,6 +171,38 @@ class NullJournal:
         return None
 
 
+class MemoryJournal:
+    """The same hash chain without the files.
+
+    Backtests use it to fingerprint a run: two replays of the same data and
+    config must end on the same hash, or the system is not deterministic.
+    """
+
+    def __init__(self, clock: Clock, keep: bool = False) -> None:
+        self._clock = clock
+        self._keep = keep
+        self.seq = 0
+        self.last_hash = GENESIS
+        self.records: list[JournalRecord] = []
+        self.counts: dict[str, int] = {}
+
+    def append(self, type_: str, payload: Any) -> JournalRecord:
+        ts = iso(self._clock.now())
+        data = to_jsonable(payload)
+        seq = self.seq + 1
+        digest = _digest(seq, ts, type_, data, self.last_hash)
+        record = JournalRecord(seq, ts, type_, data, self.last_hash, digest)
+        self.seq = seq
+        self.last_hash = digest
+        self.counts[type_] = self.counts.get(type_, 0) + 1
+        if self._keep:
+            self.records.append(record)
+        return record
+
+    def close(self) -> None:
+        return None
+
+
 def read_journal(directory: Path, after_seq: int = 0) -> Iterator[JournalRecord]:
     """Yield records in order, skipping those with ``seq <= after_seq``."""
     for path in sorted(directory.glob("journal-*.jsonl")):

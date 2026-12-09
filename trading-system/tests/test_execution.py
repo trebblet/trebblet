@@ -614,9 +614,9 @@ async def test_stop_that_cannot_be_placed_forces_an_immediate_market_close() -> 
         when=lambda r: r.order_type is OrderType.STOP,
     )
     await rig.enter("10000")
-    # three stop attempts failed -> a reduce-only market close is working
+    # the venue's refusal is final (asked once) -> a reduce-only market close is working
     stops = [u for u in rig.listener.updates if u[1] is OrderRole.STOP_LOSS and u[3] is S.REJECTED]
-    assert len(stops) == rig.config.execution.stop_attempts
+    assert len(stops) == 1
     assert [o.role for o in rig.working()] == [OrderRole.FLATTEN]
     assert "EMERGENCY_FLATTEN" in rig.listener.codes()
     await rig.quote("EUR_USD", 1.0999)
@@ -624,6 +624,93 @@ async def test_stop_that_cannot_be_placed_forces_an_immediate_market_close() -> 
     assert rig.working() == [] and await rig.venue_orders() == []
     assert rig.halts.active() == []  # closing worked, so no halt is needed
     assert rig.listener.trades[0].exit_reason == "protective stop could not be confirmed at the venue"
+
+
+async def test_stop_placement_is_retried_after_a_transient_failure() -> None:
+    rig = Rig()
+    attempts = rig.config.execution.retry.max_attempts
+    rig.broker.faults.fail(
+        "submit_order",
+        lambda: TransientBrokerError("gateway timeout"),
+        times=attempts,  # the whole first placement fails, the second one gets through
+        when=lambda r: r.order_type is OrderType.STOP,
+    )
+    await rig.enter("10000")
+    assert_protected(rig)
+    failed = [u for u in rig.listener.updates if u[1] is OrderRole.STOP_LOSS and u[3] is S.FAILED]
+    assert len(failed) == 1
+    assert "EMERGENCY_FLATTEN" not in rig.listener.codes() and rig.halts.active() == []
+
+
+async def test_refused_stop_amendment_keeps_the_previous_stop() -> None:
+    rig = Rig()
+    await rig.enter("10000")
+    old = assert_protected(rig)
+    rig.broker.faults.fail(
+        "submit_order",
+        lambda: BrokerRejectError("market is closed", code="MARKET_HALTED"),
+        times=99,
+        when=lambda r: r.order_type is OrderType.STOP,
+    )
+    trail = rig.intent(side=Side.SELL, kind=IntentType.MODIFY_PROTECTION, stop=1.0980)
+    await rig.oms.modify_protection(trail, rig.decision(trail, "10000", stop="1.09800"))
+
+    # The position was protected throughout, so nothing is closed and nothing is halted.
+    kept = assert_protected(rig)
+    assert kept.order_id == old.order_id and kept.stop_price == D("1.09500")
+    assert rig.position_qty() == D("10000") and rig.halts.active() == []
+    assert rig.listener.codes().count("STOP_UPDATE_FAILED") == 1
+    assert "EMERGENCY_FLATTEN" not in rig.listener.codes()
+    assert rig.store.load_positions(BOOK)[0].stop_loss == D("1.09500")  # the plan says what the venue holds
+    reverted = [
+        data for kind, data in rig.journal.records if kind == "PROTECTION" and "reverted_from" in data
+    ]
+    assert len(reverted) == 1 and reverted[0]["reverted_from"] == "1.09800"
+
+    # Housekeeping does not hammer the venue with the same refused request.
+    before = len(rig.broker.faults.triggered)
+    await rig.oms.housekeeping()
+    assert len(rig.broker.faults.triggered) == before
+
+    # Once the venue accepts orders again, the next amendment goes through normally.
+    rig.broker.faults.clear()
+    again = rig.intent(side=Side.SELL, kind=IntentType.MODIFY_PROTECTION, stop=1.0985)
+    await rig.oms.modify_protection(again, rig.decision(again, "10000", stop="1.09850"))
+    assert assert_protected(rig).stop_price == D("1.09850")
+
+
+async def test_failed_policy_close_reports_that_the_stop_still_protects() -> None:
+    rig = Rig()
+    await rig.enter("10000")
+    rig.broker.faults.fail(
+        "submit_order",
+        lambda: BrokerRejectError("market is closed", code="MARKET_HALTED"),
+        times=10_000,
+        when=lambda r: r.order_type is OrderType.MARKET,
+    )
+    assert not await rig.oms.flatten_all("kill_switch")
+    critical = [code for sev, code, _ in rig.listener.incidents if sev is Severity.CRITICAL]
+    assert critical == ["FLATTEN_FAILED"]
+    halt = rig.halts.get(unprotected_key(BOOK))
+    assert halt is not None and "its stop is still working" in halt.reason
+    stops = [o for o in rig.working() if o.role is OrderRole.STOP_LOSS]
+    assert len(stops) == 1 and stops[0].is_working  # the stop was never touched
+
+    # The close is retried with a growing delay instead of once a second.
+    def closes() -> int:
+        return sum(1 for u in rig.listener.updates if u[1] is OrderRole.FLATTEN and u[3] is S.REJECTED)
+
+    first = closes()
+    assert first == 1  # a refusal is not retried in a tight loop
+    rig.clock.advance(6)
+    await rig.oms.housekeeping()
+    assert closes() == first + 1
+    rig.clock.advance(6)  # the delay has doubled to 10 s: too early
+    await rig.oms.housekeeping()
+    assert closes() == first + 1
+    rig.clock.advance(5)
+    await rig.oms.housekeeping()
+    assert closes() == first + 2
 
 
 async def test_position_that_can_neither_be_protected_nor_closed_halts_the_book() -> None:

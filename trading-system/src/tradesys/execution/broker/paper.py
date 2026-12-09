@@ -164,6 +164,8 @@ class PaperBroker:
         self._seq = 0
         self._order_seq = 0
         self._last_rollover: datetime | None = None
+        #: Financing is only looked at again once the clock passes this instant.
+        self._next_rollover: datetime | None = None
         self.faults = FaultInjector()
         #: Set whenever state changed; the owner persists and clears it.
         self.dirty = False
@@ -435,7 +437,10 @@ class PaperBroker:
     # -- financing ----------------------------------------------------------
 
     def _accrue_financing(self, now: datetime) -> None:
+        if self._next_rollover is not None and now < self._next_rollover:
+            return
         current = self._calendar.prev_rollover(now)
+        self._next_rollover = self._calendar.next_rollover(now)
         if self._last_rollover is None:
             self._last_rollover = current
             return
@@ -563,6 +568,7 @@ class PaperBroker:
         self._seq = int(state["seq"])
         self._order_seq = int(state["order_seq"])
         self._last_rollover = parse_ts(state["last_rollover"]) if state.get("last_rollover") else None
+        self._next_rollover = None
         self._positions = {
             s: _SimPosition(Decimal(q), Decimal(a))
             for s, (q, a) in dict(state.get("positions") or {}).items()

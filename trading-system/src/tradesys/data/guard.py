@@ -157,7 +157,8 @@ class DataIntegrityGuard:
 
     # -- bars ---------------------------------------------------------------
 
-    def check_bar(self, bar: Bar) -> GuardResult:
+    def check_bar(self, bar: Bar, *, historical: bool = False) -> GuardResult:
+        """Validate one bar.  ``historical`` marks warm-up data, which is old by definition."""
         symbol = bar.symbol
         if symbol not in self._instruments:
             return self._reject(symbol, "UNKNOWN_SYMBOL")
@@ -223,7 +224,7 @@ class DataIntegrityGuard:
                 gap_bars = self._missing_bars(prev.close_ts, bar.open_ts, span)
 
         state.last = bar
-        if (now - bar.close_ts).total_seconds() * 1000.0 > self._cfg.max_bar_delay_ms:
+        if not historical and (now - bar.close_ts).total_seconds() * 1000.0 > self._cfg.max_bar_delay_ms:
             self.stats[(symbol, "LATE_BAR")] += 1
             return GuardResult(Verdict.ACCEPT_LATE, "LATE_BAR", f"closed {bar.close_ts}", gap_bars)
         if gap_bars:

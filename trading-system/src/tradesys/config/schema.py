@@ -97,6 +97,8 @@ class SimCosts(_Model):
     #: Pips credited (+) or charged (-) per day for holding long / short.
     swap_long_pips: float = 0.0
     swap_short_pips: float = 0.0
+    #: Backtests widen the modelled spread by this factor inside the rollover blackout window.
+    rollover_spread_mult: float = Field(default=3.0, ge=1.0)
 
 
 class InstrumentConfig(_Model):

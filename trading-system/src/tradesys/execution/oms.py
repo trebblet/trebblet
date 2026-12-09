@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol
@@ -91,6 +92,22 @@ class OmsListener(Protocol):
     ) -> None: ...
 
 
+#: A failed market close is retried after this long, doubling up to the maximum.
+_FLATTEN_RETRY_S = 5.0
+_FLATTEN_RETRY_MAX_S = 300.0
+#: Same for a stop amendment that was refused while the previous stop still covers the position.
+_STOP_RETRY_S = 5.0
+_STOP_RETRY_MAX_S = 300.0
+
+
+@dataclass(frozen=True, slots=True)
+class _StopRetry:
+    #: (stop price, quantity) that could not be placed.
+    target: tuple[Decimal, Decimal]
+    not_before: datetime
+    delay: float
+
+
 def unprotected_key(book: str) -> str:
     return f"unprotected:{book}"
 
@@ -129,7 +146,10 @@ class OrderManager:
         self._orders: dict[str, Order] = {}
         self._dirty: set[PositionKey] = set()
         self._syncing: set[PositionKey] = set()
+        #: Positions whose market close failed -> time of the last attempt.
         self._unprotected: dict[PositionKey, datetime] = {}
+        self._flatten_backoff: dict[PositionKey, float] = {}
+        self._stop_retry: dict[PositionKey, _StopRetry] = {}
         self._tp_failed: dict[PositionKey, Decimal] = {}
         self._cancel_reason: dict[str, str] = {}
         self._cursor: str | None = None
@@ -173,6 +193,10 @@ class OrderManager:
     @property
     def unprotected(self) -> list[PositionKey]:
         return sorted(self._unprotected)
+
+    def _clear_unprotected(self, key: PositionKey) -> None:
+        self._unprotected.pop(key, None)
+        self._flatten_backoff.pop(key, None)
 
     # ------------------------------------------------------------------
     # persistence helpers
@@ -513,7 +537,7 @@ class OrderManager:
             self._orders[order.order_id] = order
         self._dirty.add(key)
         if effect.position is None:
-            self._unprotected.pop(key, None)
+            self._clear_unprotected(key)
             self._tp_failed.pop(key, None)
 
         slippage: float | None = None
@@ -697,6 +721,7 @@ class OrderManager:
         pos = self._ledger.position(strategy_id, symbol)
         mine = self.orders_for(strategy_id, symbol)
         if pos is None:
+            self._stop_retry.pop(key, None)
             # Flat: nothing may remain that could trade against a position that no longer exists.
             for order in mine:
                 if order.role is not OrderRole.ENTRY:
@@ -712,14 +737,30 @@ class OrderManager:
 
         closing = Side.SELL if pos.qty > ZERO else Side.BUY
         qty = abs(pos.qty)
-        ok = await self._ensure(key, OrderRole.STOP_LOSS, pos.stop_loss, qty, closing)
+        wanted = pos.stop_loss
+        retry = self._stop_retry.get(key)
+        if (
+            retry is not None
+            and retry.target == (wanted, qty)
+            and self._now() < retry.not_before
+            and self._covering_stop(key, qty, closing) is not None
+        ):
+            return  # the same update failed moments ago and the position is still covered
+        ok = await self._ensure(key, OrderRole.STOP_LOSS, wanted, qty, closing)
         if not ok:
             current = self._ledger.position(strategy_id, symbol)
-            if current is None or abs(current.qty) != qty or current.stop_loss != pos.stop_loss:
+            if current is None or abs(current.qty) != qty or current.stop_loss != wanted:
                 self._dirty.add(key)  # the position moved under us: evaluate again
                 return
-            await self._emergency_flatten(key, "protective stop could not be confirmed at the venue")
+            fallback = self._covering_stop(key, qty, closing)
+            if fallback is None:
+                await self._emergency_flatten(key, "protective stop could not be confirmed at the venue")
+                return
+            # Only the *update* failed.  The previous stop still covers the whole position,
+            # so closing it would turn a refused amendment into a realised loss.
+            self._keep_previous_stop(current, fallback, wanted, qty, retry)
             return
+        self._stop_retry.pop(key, None)
 
         pos = self._ledger.position(strategy_id, symbol)
         if pos is None or abs(pos.qty) != qty:
@@ -741,6 +782,55 @@ class OrderManager:
                     strategy_id=strategy_id,
                     symbol=symbol,
                 )
+
+    def _covering_stop(self, key: PositionKey, qty: Decimal, closing: Side) -> Order | None:
+        """A confirmed working stop that protects at least ``qty`` of the position."""
+        for order in sorted(self.orders_for(*key), key=lambda o: (o.created_ts, o.order_id)):
+            if (
+                order.role is OrderRole.STOP_LOSS
+                and order.is_working
+                and not order.cancel_requested
+                and order.side is closing
+                and order.remaining_qty >= qty
+            ):
+                return order
+        return None
+
+    def _keep_previous_stop(
+        self, pos: Position, fallback: Order, wanted: Decimal, qty: Decimal, retry: _StopRetry | None
+    ) -> None:
+        key: PositionKey = (pos.strategy_id, pos.symbol)
+        delay = min(retry.delay * 2.0, _STOP_RETRY_MAX_S) if retry is not None else _STOP_RETRY_S
+        self._stop_retry[key] = _StopRetry((wanted, qty), self._now() + timedelta(seconds=delay), delay)
+        level = fallback.stop_price
+        if level is not None and level != wanted:
+            # Make the plan say what the venue holds; the strategy will ask again on a later bar.
+            self._ledger.set_protection(
+                pos.strategy_id, pos.symbol, stop_loss=level, take_profit=pos.take_profit
+            )
+            self._store.save_position(pos)
+            self._journal.append(
+                "PROTECTION",
+                {
+                    "book": self.book,
+                    "position_id": pos.position_id,
+                    "strategy_id": pos.strategy_id,
+                    "symbol": pos.symbol,
+                    "stop_loss": level,
+                    "take_profit": pos.take_profit,
+                    "reverted_from": wanted,
+                },
+            )
+        if retry is None or retry.target != (wanted, qty):
+            self._incident(
+                Severity.WARNING,
+                "STOP_UPDATE_FAILED",
+                f"stop for {pos.strategy_id} {pos.symbol} could not be moved to {wanted} for {qty}; "
+                f"the previous stop at {level} for {fallback.remaining_qty} remains in force",
+                strategy_id=pos.strategy_id,
+                symbol=pos.symbol,
+                position_id=pos.position_id,
+            )
 
     @staticmethod
     def _level(order: Order) -> Decimal | None:
@@ -794,6 +884,8 @@ class OrderManager:
                 # duplicate is cancelled by the next sync.
                 order.cancel_requested = True
                 self._store.save_order(order)
+            elif order.status is OrderStatus.REJECTED:
+                return None  # the venue's answer is final; asking again changes nothing
         return None
 
     def _protective_order(
@@ -835,7 +927,7 @@ class OrderManager:
         for attempt in range(self._cfg.flatten_attempts):
             pos = self._ledger.position(strategy_id, symbol)
             if pos is None:
-                self._unprotected.pop(key, None)
+                self._clear_unprotected(key)
                 return True
             if any(o.role is OrderRole.FLATTEN for o in self.orders_for(strategy_id, symbol)):
                 return True  # a close is already working
@@ -858,27 +950,34 @@ class OrderManager:
                 return True  # accepted; the fill arrives through the activity feed
             if order.status is OrderStatus.PENDING_SUBMIT:
                 return True  # outcome unknown: never send a second close on top of it
+            if order.status is OrderStatus.REJECTED:
+                break  # refused outright (e.g. market closed): retry later, not in a tight loop
         pos = self._ledger.position(strategy_id, symbol)
         if pos is None:
-            self._unprotected.pop(key, None)
+            self._clear_unprotected(key)
             return True
         first = key not in self._unprotected
         self._unprotected[key] = self._now()
         if first:
+            stop_working = any(
+                o.role is OrderRole.STOP_LOSS and o.is_working and not o.cancel_requested
+                for o in self.orders_for(strategy_id, symbol)
+            )
+            state = "its stop is still working" if stop_working else "it has NO working stop"
             self._halts.set(
                 unprotected_key(self.book),
                 HaltLevel.EMERGENCY_HALT,
                 HaltScope.BOOK,
                 self.book,
-                f"position {strategy_id} {symbol} {pos.qty} is unprotected and could not be closed: {reason}",
+                f"position {strategy_id} {symbol} {pos.qty} could not be closed ({reason}); {state}",
                 HaltClear.MANUAL,
                 source="oms",
             )
             self._incident(
                 Severity.CRITICAL,
-                "UNPROTECTED_POSITION",
-                f"{strategy_id} {symbol} {pos.qty} has no stop and the market close failed: {reason}. "
-                "Manual intervention required.",
+                "FLATTEN_FAILED" if stop_working else "UNPROTECTED_POSITION",
+                f"{strategy_id} {symbol} {pos.qty} could not be closed at market ({reason}); {state}. "
+                "The close is retried with back-off; manual intervention may be required.",
                 strategy_id=strategy_id,
                 symbol=symbol,
                 position_id=pos.position_id,
@@ -924,7 +1023,9 @@ class OrderManager:
             elif order.expire_ts is not None and now >= order.expire_ts:
                 await self._cancel(order, "dead order" if order.order_type is OrderType.MARKET else "ttl")
         for key, since in list(self._unprotected.items()):
-            if (now - since).total_seconds() >= 5.0:
+            delay = self._flatten_backoff.get(key, _FLATTEN_RETRY_S)
+            if (now - since).total_seconds() >= delay:
+                self._flatten_backoff[key] = min(delay * 2.0, _FLATTEN_RETRY_MAX_S)
                 await self._emergency_flatten(key, "retrying close of unprotected position")
         await self.sync_all()
 
@@ -965,7 +1066,7 @@ class OrderManager:
         after = self._ledger.positions.get(key)
         if after is None:
             self._store.delete_position(self.book, strategy_id, symbol)
-            self._unprotected.pop(key, None)
+            self._clear_unprotected(key)
         else:
             after.updated_ts = self._now()
             self._store.save_position(after)

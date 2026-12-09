@@ -24,6 +24,9 @@ from tradesys.data.sessions import TradingCalendar
 
 _SECONDS_PER_YEAR = 365.25 * 86_400
 _REGIMES = ("trend_up", "trend_down", "range", "chop")
+#: Drift per bar in a trending regime, in units of the bar's volatility.  Deliberately
+#: mild: the generator exists to exercise the plumbing, not to hand strategies an edge.
+_TREND_DRIFT = 0.08
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,9 +117,9 @@ class SyntheticMarket:
         sigma = model.annual_vol * math.sqrt(self._dt) * vol_mult
         noise = self._rng.gauss(0.0, 1.0)
         if state.regime == "trend_up":
-            drift, vol = 0.35 * sigma, 0.85 * sigma
+            drift, vol = _TREND_DRIFT * sigma, 0.9 * sigma
         elif state.regime == "trend_down":
-            drift, vol = -0.35 * sigma, 0.85 * sigma
+            drift, vol = -_TREND_DRIFT * sigma, 0.9 * sigma
         elif state.regime == "range":
             drift, vol = -0.06 * (state.log_price - state.anchor), 0.9 * sigma
         else:  # chop: no drift, fat noise
