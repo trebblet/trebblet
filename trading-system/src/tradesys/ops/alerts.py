@@ -34,6 +34,7 @@ from tradesys.core.clock import Clock
 from tradesys.core.errors import ConfigError
 from tradesys.core.serde import to_jsonable
 from tradesys.core.types import Severity
+from tradesys.ops.logging_setup import RESERVED_LOG_FIELDS
 
 log = logging.getLogger("tradesys.alerts")
 
@@ -103,9 +104,11 @@ class LogSink:
         self.min_severity = min_severity
 
     async def send(self, alert: Alert) -> None:
-        log.log(
-            _LOG_LEVEL[alert.severity], alert.text(), extra={"alert_code": alert.code, **dict(alert.context)}
-        )
+        # ``extra`` may not shadow the record's own attributes (logging raises if it does).
+        extra: dict[str, Any] = {"alert_code": alert.code}
+        for key, value in alert.context.items():
+            extra[f"ctx_{key}" if key in RESERVED_LOG_FIELDS else key] = value
+        log.log(_LOG_LEVEL[alert.severity], alert.text(), extra=extra)
 
     async def close(self) -> None:
         return None

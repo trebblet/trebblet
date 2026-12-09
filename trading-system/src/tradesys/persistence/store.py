@@ -377,6 +377,14 @@ class Store:
         ).fetchall()
         return [decode(Order, json.loads(r["payload"])) for r in rows]
 
+    def order_status_counts(self, book: str, strategy_id: str, role: str = "ENTRY") -> dict[str, int]:
+        """How one strategy's orders of a role ended up, per status - input to promotion gates."""
+        rows = self._exec(
+            "SELECT status, COUNT(*) AS n FROM orders WHERE book=? AND strategy_id=? AND role=? GROUP BY status",
+            (book, strategy_id, role),
+        )
+        return {row["status"]: int(row["n"]) for row in rows}
+
     def order_events(self, order_id: str) -> list[tuple[str | None, str, str]]:
         rows = self._exec(
             "SELECT from_status, to_status, reason FROM order_events WHERE order_id=? ORDER BY id",

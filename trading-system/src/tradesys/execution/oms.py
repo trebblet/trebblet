@@ -450,6 +450,9 @@ class OrderManager:
 
     def _adopt(self, order: Order, seen: BrokerOrder) -> None:
         """Bring a local order in line with what the venue reports for it."""
+        if order.broker_order_id and seen.broker_order_id and seen.broker_order_id != order.broker_order_id:
+            # Another venue order under our id (a refused repeat, say) is not this order's fate.
+            return
         if order.broker_order_id is None:
             order.broker_order_id = seen.broker_order_id
         if order.is_terminal:
@@ -473,6 +476,15 @@ class OrderManager:
         for attempt in range(self._cfg.unknown_lookup_attempts):
             if attempt:
                 await self._sleep(self._cfg.unknown_lookup_delay_ms / 1000.0)
+            # The venue's own event log is the authority.  An order that was created, filled
+            # or cancelled appears there under our id even on venues whose lookup by client
+            # id only finds orders that are still working.
+            try:
+                await self._drain_activity()
+            except BrokerError:
+                continue
+            if order.status is not OrderStatus.PENDING_SUBMIT:
+                return
             try:
                 seen = await self._gateway.get_order(order.order_id)
             except BrokerError:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -226,6 +227,14 @@ class TradingEngine:
     def _notify(self, severity: Severity, code: str, message: str, **context: Any) -> None:
         self._notifier.notify(Alert(self.clock.now(), severity, code, message, context))
 
+    def alert(self, severity: Severity, code: str, message: str, **context: Any) -> None:
+        """Raise an alert on the engine's notifier (used by the runner around the core)."""
+        self._notify(severity, code, message, **context)
+
+    def record(self, type_: str, payload: Any) -> None:
+        """Append one record to the audit journal."""
+        self._journal.append(type_, payload)
+
     def _on_halt_change(self, halt: Halt, active: bool) -> None:
         """Every safe-mode change is journalled and persisted the moment it happens."""
         self._journal.append("HALT", {"active": active, "halt": halt})
@@ -283,6 +292,7 @@ class TradingEngine:
                     )
         self.running = True
         self._persist(now)
+        self._apply_kill_flag()
         level = self.halts.level()
         self._notify(
             Severity.INFO if level is HaltLevel.NONE else Severity.WARNING,
@@ -668,6 +678,13 @@ class TradingEngine:
             )
         return changed
 
+    def _apply_kill_flag(self) -> None:
+        flag = self.config.risk.kill_switch
+        if flag != "off":
+            self.kill(
+                "risk.kill_switch is set in the configuration", flatten=flag == "flatten", source="config"
+            )
+
     def halt(
         self,
         *,
@@ -707,6 +724,11 @@ class TradingEngine:
             keys = [key]
         cleared: list[str] = []
         for item in keys:
+            if item == KILL_KEY and self.config.risk.kill_switch != "off":
+                raise ValueError(
+                    "the kill switch is set in the configuration (risk.kill_switch); "
+                    "set it to 'off' and reload before resuming"
+                )
             for book in self.books.values():
                 if item == unprotected_key(book.name) and book.oms.unprotected:
                     raise ValueError(
@@ -811,6 +833,7 @@ class TradingEngine:
                 "source": source,
             },
         )
+        self._apply_kill_flag()
         self._notify(
             Severity.WARNING if plan.loosened else Severity.INFO,
             "CONFIG_RELOADED",
@@ -823,6 +846,20 @@ class TradingEngine:
     # ------------------------------------------------------------------
     # introspection
     # ------------------------------------------------------------------
+
+    def required_warmup_bars(self) -> int:
+        """Base bars needed before every strategy and regime classifier is primed."""
+        base = self.config.data.base_timeframe.seconds
+        need = 0
+        for strategy in self.strategies.values():
+            for timeframe, bars in strategy.required_history().items():
+                need = max(need, math.ceil(bars * timeframe.seconds / base))
+        for (_symbol, timeframe), classifier in self._classifiers.items():
+            need = max(need, math.ceil(classifier.warmup_bars * timeframe.seconds / base))
+        corr = self.config.risk.correlation
+        if corr.enabled:
+            need = max(need, math.ceil((corr.min_obs + 1) * corr.timeframe.seconds / base))
+        return need
 
     def heartbeat(self) -> dict[str, Any]:
         """Small liveness record for the watchdog."""

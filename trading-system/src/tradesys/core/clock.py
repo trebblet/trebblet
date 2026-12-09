@@ -32,6 +32,29 @@ class SystemClock:
         return time.monotonic()
 
 
+class VirtualClock:
+    """A running clock that starts at any instant and may run faster than real time.
+
+    The paced synthetic and replay feeds use it so that the *live* runner - tasks,
+    timers, heartbeats and all - can cover days of market time in minutes.  Every
+    interval the system measures (staleness, order lifetimes, reconciliation) is
+    measured on this clock, so behaviour is the same at any speed.
+    """
+
+    def __init__(self, start: datetime | None = None, speed: float = 1.0) -> None:
+        if speed <= 0:
+            raise ValueError("speed must be positive")
+        self.speed = speed
+        self._start = ensure_utc(start) if start is not None else datetime.now(UTC)
+        self._origin = time.monotonic()
+
+    def now(self) -> datetime:
+        return self._start + timedelta(seconds=self.monotonic())
+
+    def monotonic(self) -> float:
+        return (time.monotonic() - self._origin) * self.speed
+
+
 class SimClock:
     """A clock that only moves when told to, and never backwards."""
 

@@ -43,7 +43,32 @@ def load_config(path: Path | str) -> AppConfig:
         raise ConfigError(f"cannot read config {path}: {exc}") from exc
     except yaml.YAMLError as exc:
         raise ConfigError(f"config {path} is not valid YAML: {exc}") from exc
-    return parse_config(raw, source=str(path))
+    return resolve_paths(parse_config(raw, source=str(path)), path.parent)
+
+
+def resolve_paths(config: AppConfig, base: Path) -> AppConfig:
+    """Anchor every relative path in ``config`` at ``base`` (the config file's directory).
+
+    The engine, its watchdog and the command-line tools must agree on where the state
+    directory and the kill file are, whatever directory each happens to be started from.
+    """
+    base = base.resolve()
+
+    def anchor(value: Path | None) -> Path | None:
+        if value is None or value.is_absolute():
+            return value
+        return base / value
+
+    return config.model_copy(
+        update={
+            "system": config.system.model_copy(update={"data_dir": anchor(config.system.data_dir)}),
+            "data": config.data.model_copy(
+                update={"feed": config.data.feed.model_copy(update={"path": anchor(config.data.feed.path)})}
+            ),
+            "backtest": config.backtest.model_copy(update={"data_dir": anchor(config.backtest.data_dir)}),
+            "news": config.news.model_copy(update={"calendar_file": anchor(config.news.calendar_file)}),
+        }
+    )
 
 
 def parse_config(raw: Any, source: str = "<memory>") -> AppConfig:
@@ -147,7 +172,8 @@ def plan_reload(current: AppConfig, path: Path | str) -> ReloadPlan:
     except ConfigError as exc:
         return ReloadPlan(config=None, error=str(exc))
 
-    old = current.model_dump(mode="json")
+    # Compare like with like: the running config may predate path resolution.
+    old = resolve_paths(current, Path(path).parent).model_dump(mode="json")
     new = candidate.model_dump(mode="json")
     changed: list[str] = []
     blocked: list[str] = []

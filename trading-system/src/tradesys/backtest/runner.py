@@ -21,7 +21,6 @@ Fill model (deliberately pessimistic)
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -106,17 +105,7 @@ class BacktestResult:
 
 def required_warmup_bars(engine: TradingEngine) -> int:
     """Base bars needed before every strategy and regime classifier is primed."""
-    base = engine.config.data.base_timeframe.seconds
-    need = 0
-    for strategy in engine.strategies.values():
-        for timeframe, bars in strategy.required_history().items():
-            need = max(need, math.ceil(bars * timeframe.seconds / base))
-    for (_symbol, timeframe), classifier in engine._classifiers.items():
-        need = max(need, math.ceil(classifier.warmup_bars * timeframe.seconds / base))
-    corr = engine.config.risk.correlation
-    if corr.enabled:
-        need = max(need, math.ceil((corr.min_obs + 1) * corr.timeframe.seconds / base))
-    return need
+    return engine.required_warmup_bars()
 
 
 class BacktestRunner:

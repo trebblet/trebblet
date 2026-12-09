@@ -272,7 +272,10 @@ async def test_backtest_window_and_inputs_are_validated(
 async def test_guarded_stage_scales_a_backtest_unless_overridden(data: dict[str, list[Bar]]) -> None:
     def live_guarded(raw: dict[str, Any]) -> None:
         research(raw)
-        raw["books"] = {"live": {"venue": {"type": "oanda"}}}  # never contacted: backtests simulate
+        # A real venue needs the venue's own feed to be a valid config.  Neither is contacted:
+        # a backtest simulates every venue and replays the bars it is given.
+        raw["books"] = {"live": {"venue": {"type": "oanda"}}}
+        raw.setdefault("data", {})["feed"] = {"type": "oanda"}
         for strategy in raw["strategies"]:
             strategy.update(mode="live", stage="guarded")
 

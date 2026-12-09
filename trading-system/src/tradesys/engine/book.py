@@ -367,6 +367,25 @@ class Book:
         self._persist(now)
 
     async def stop(self) -> None:
+        """Persist and disconnect.  Positions keep their protective orders at the venue.
+
+        Resting *entry* orders are cancelled first on a real venue: one that filled while
+        nobody is running would open a position with no stop until the next start.  (The
+        simulator cannot fill anything while the engine is down, so paper books keep theirs.)
+        """
+        if self.started and not self.gateway.is_simulated:
+            try:
+                cancelled = await self.oms.cancel_entries(reason="shutdown")
+                if cancelled:
+                    log.warning(
+                        "cancelled %d resting entry orders on shutdown", cancelled, extra={"book": self.name}
+                    )
+            except BrokerError as exc:
+                self._notify(
+                    Severity.ERROR,
+                    "SHUTDOWN_CANCEL_FAILED",
+                    f"could not cancel resting entry orders on shutdown: {exc}",
+                )
         self._persist(self._clock.now(), force=True)
         await self.adapter.close()
 

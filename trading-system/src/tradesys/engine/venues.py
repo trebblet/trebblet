@@ -79,6 +79,7 @@ def default_adapter_factory(book: str, book_cfg: BookConfig, ctx: VenueContext) 
             prefix=ctx.config.system.client_id_prefix,
             clock=ctx.clock,
             request_timeout_s=ctx.config.execution.request_timeout_s,
+            account_currency=ctx.config.system.account_currency,
         )
     raise ConfigError(f"book {book}: unsupported venue {venue!r}")
 

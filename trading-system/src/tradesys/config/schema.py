@@ -195,9 +195,24 @@ class FeedConfig(_Model):
     bar_poll_timeout_s: float = Field(default=45.0, gt=0.0)
     #: synthetic feed
     seed: int = 7
-    speed: float = Field(default=1.0, gt=0.0)
+    #: synthetic / replay feeds: market seconds per real second (1 = real time).
+    speed: float = Field(default=1.0, gt=0.0, le=600.0)
     #: replay feed: directory of ``<SYMBOL>_<TIMEFRAME>.csv`` files
     path: Path | None = None
+    #: oanda feed: where prices come from.  Market data only needs a practice token, so
+    #: shadow and paper books can run on real prices with no live account at all.
+    environment: Literal["practice", "live"] = "practice"
+    account_id_env: EnvName = "OANDA_ACCOUNT_ID"
+    token_env: EnvName = "OANDA_API_TOKEN"
+
+    _v_account = field_validator("account_id_env")(_check_env_name)
+    _v_token = field_validator("token_env")(_check_env_name)
+
+    @model_validator(mode="after")
+    def _v_source(self) -> Self:
+        if self.type == "replay" and self.path is None:
+            raise ValueError("a replay feed needs data.feed.path (a directory of bar files)")
+        return self
 
 
 class DataConfig(_Model):
@@ -522,6 +537,10 @@ class RiskConfig(_Model):
     throttle: ThrottleConfig = ThrottleConfig()
     correlation: CorrelationConfig = CorrelationConfig()
     health: HealthConfig = HealthConfig()
+    #: Kill switch as a configuration flag: "halt" blocks every new entry, "flatten" also
+    #: closes every position.  Honoured at start-up and on hot reload.  Setting it back to
+    #: "off" does not resume trading by itself: that always takes an explicit resume.
+    kill_switch: Literal["off", "halt", "flatten"] = "off"
 
     @model_validator(mode="after")
     def _v_consistency(self) -> Self:
@@ -730,8 +749,10 @@ class AlertsConfig(_Model):
 
 class ControlApiConfig(_Model):
     enabled: bool = True
+    #: Keep this on the loopback interface; put a reverse proxy with TLS in front otherwise.
     host: str = "127.0.0.1"
-    port: int = Field(default=8787, gt=0, lt=65_536)
+    #: 0 lets the operating system pick a free port (useful for tests only).
+    port: int = Field(default=8787, ge=0, lt=65_536)
     token_env: EnvName = "TRADESYS_API_TOKEN"
 
 
@@ -864,6 +885,14 @@ class AppConfig(_Model):
             if total > 1.0 + 1e-9:
                 errors.append(f"capital weights of enabled {mode.value} strategies sum to {total:.3f} > 1")
 
+        if self.data.feed.type != "oanda":
+            for mode in self.active_modes():
+                book = self.books.get(mode)
+                if book is not None and book.venue.type != "paper":
+                    errors.append(
+                        f"books.{mode.value} points at a real venue but data.feed.type is "
+                        f"{self.data.feed.type!r}: real orders may only be driven by the venue's own prices"
+                    )
         if self.risk.correlation.enabled and self.risk.correlation.timeframe not in active:
             errors.append("risk.correlation.timeframe is not produced by data")
         for group in self.risk.exposure.max_group_leverage:
