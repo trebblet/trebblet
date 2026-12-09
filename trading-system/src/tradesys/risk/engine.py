@@ -20,6 +20,8 @@ never refused because of a halt, a session, a spread or a stale bar.
 
 from __future__ import annotations
 
+import itertools
+import logging
 import math
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -57,6 +59,27 @@ from tradesys.risk.correlation import CorrelationTracker
 from tradesys.risk.exposure import Exposure, PendingEntry, build_exposure
 from tradesys.risk.halts import HaltRegistry
 from tradesys.risk.health import StrategyHealthMonitor
+
+log = logging.getLogger(__name__)
+
+#: Reject code of a verdict the gatekeeper could not reach (see :meth:`RiskEngine.evaluate`).
+RISK_ENGINE_ERROR = "RISK_ENGINE_ERROR"
+SLIPPAGE_TOO_HIGH = "SLIPPAGE_TOO_HIGH"
+
+#: Limits are inclusive.  Prices and distances are binary floats, so a value that sits exactly
+#: on its limit can come out a hair to either side of it; this much is not a breach.
+_REL_TOLERANCE = 1e-9
+
+#: Up to this many working entries, every combination of them filling is checked exactly.
+_MAX_ENUMERATED_PENDING = 6
+
+
+def _over(value: float, limit: float) -> bool:
+    return value > limit + _REL_TOLERANCE * abs(limit)
+
+
+def _under(value: float, limit: float) -> bool:
+    return value < limit - _REL_TOLERANCE * abs(limit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,13 +286,34 @@ class RiskEngine:
     # -- public -------------------------------------------------------------
 
     def evaluate(self, intent: TradeIntent, profile: StrategyProfile) -> RiskDecision:
+        """Approve, resize or reject ``intent``.  Always returns a verdict.
+
+        A check that blows up has not approved anything: the intent is rejected
+        with :data:`RISK_ENGINE_ERROR` instead of the error escaping and taking
+        the rest of the bar's intents with it.
+        """
         if profile.strategy_id != intent.strategy_id or profile.book != self.book:
             raise ValueError("intent routed to the wrong book or profile")
-        if intent.intent_type is IntentType.ENTRY:
-            return self._evaluate_entry(intent, profile)
-        if intent.intent_type in (IntentType.EXIT, IntentType.REDUCE):
-            return self._evaluate_exit(intent)
-        return self._evaluate_modify(intent)
+        try:
+            if intent.intent_type is IntentType.ENTRY:
+                return self._evaluate_entry(intent, profile)
+            if intent.intent_type in (IntentType.EXIT, IntentType.REDUCE):
+                return self._evaluate_exit(intent)
+            return self._evaluate_modify(intent)
+        except Exception as exc:
+            log.exception(
+                "risk evaluation failed; intent rejected",
+                extra={
+                    "book": self.book,
+                    "intent_id": intent.intent_id,
+                    "correlation_id": intent.correlation_id,
+                    "strategy_id": intent.strategy_id,
+                    "symbol": intent.symbol,
+                },
+            )
+            trace = _Trace()
+            failure = trace.fail("gatekeeper", RISK_ENGINE_ERROR, f"{type(exc).__name__}: {exc}")
+            return self._reject(intent, trace, failure)
 
     # -- decision builders --------------------------------------------------
 
@@ -525,7 +569,7 @@ class RiskEngine:
         spread = quote.ask - quote.bid
         spread_pips = inst.pips(spread)
         max_spread = self._max_spread.get(symbol, fcfg.max_spread_pips)
-        if spread_pips > max_spread:
+        if _over(spread_pips, max_spread):
             return self._reject(
                 intent, t, t.fail("execution", "SPREAD_TOO_WIDE", value=spread_pips, limit=max_spread), equity
             )
@@ -555,7 +599,7 @@ class RiskEngine:
             )
         scfg = cfg.sizing
         min_distance = max(inst.from_pips(scfg.min_stop_pips), scfg.min_stop_spread_mult * spread)
-        if stop_distance < min_distance:
+        if _under(stop_distance, min_distance):
             return self._reject(
                 intent,
                 t,
@@ -567,7 +611,7 @@ class RiskEngine:
                 ),
                 equity,
             )
-        if stop_distance > ref_f * scfg.max_stop_pct / 100.0:
+        if _over(stop_distance, ref_f * scfg.max_stop_pct / 100.0):
             return self._reject(
                 intent,
                 t,
@@ -580,7 +624,7 @@ class RiskEngine:
                 equity,
             )
         ratio = spread / stop_distance
-        if ratio > fcfg.max_spread_to_stop_ratio:
+        if _over(ratio, fcfg.max_spread_to_stop_ratio):
             return self._reject(
                 intent,
                 t,
@@ -594,12 +638,18 @@ class RiskEngine:
                 t.fail("execution", "TAKE_PROFIT_WRONG_SIDE", f"target {take_f} vs entry {ref_f}"),
                 equity,
             )
-        recent_slip = self._health.recent_slippage_pips(intent.strategy_id)
-        if recent_slip is not None and recent_slip > fcfg.max_slippage_pips:
+        # Recent means recent: the filter needs a few fills to go on and forgets them after the
+        # lookback, so a strategy it has stopped is let back in without anybody having to act.
+        recent_slip = self._health.recent_slippage_pips(
+            intent.strategy_id,
+            lookback_s=fcfg.slippage_lookback_hours * 3600.0,
+            min_trades=fcfg.slippage_min_trades,
+        )
+        if recent_slip is not None and _over(recent_slip, fcfg.max_slippage_pips):
             return self._reject(
                 intent,
                 t,
-                t.fail("execution", "SLIPPAGE_TOO_HIGH", value=recent_slip, limit=fcfg.max_slippage_pips),
+                t.fail("execution", SLIPPAGE_TOO_HIGH, value=recent_slip, limit=fcfg.max_slippage_pips),
                 equity,
             )
         t.ok("execution", f"spread {spread_pips:.2f} pips", value=spread_pips, limit=max_spread)
@@ -624,6 +674,13 @@ class RiskEngine:
             value=risk_amount,
         )
 
+        # The ceiling bounds the full-size trade.  The multipliers cut down from there, so a
+        # degraded, stressed or guarded strategy is always smaller than it would be at full standing.
+        risk_ceiling = equity * scfg.max_risk_per_trade_pct_equity / 100.0
+        if risk_amount > risk_ceiling:
+            t.ok("risk_ceiling", "clipped to the per-trade ceiling", value=risk_ceiling, limit=risk_ceiling)
+            risk_amount = risk_ceiling
+
         def scale(name: str, multiplier: float, detail: str) -> None:
             nonlocal risk_amount
             if multiplier < 1.0:
@@ -641,10 +698,6 @@ class RiskEngine:
             )
         if profile.guarded:
             scale("guarded_stage", self._rollout.guarded.risk_multiplier, "guarded live sizing")
-        risk_ceiling = equity * scfg.max_risk_per_trade_pct_equity / 100.0
-        if risk_amount > risk_ceiling:
-            t.ok("risk_ceiling", "clipped to the per-trade ceiling", value=risk_ceiling, limit=risk_ceiling)
-            risk_amount = risk_ceiling
 
         loss_per_unit = (stop_distance + inst.from_pips(scfg.slippage_allowance_pips)) * contract * rate
         requested = inst.qty_floor(risk_amount / loss_per_unit)
@@ -701,18 +754,20 @@ class RiskEngine:
             cap_notional(
                 "currency_exposure",
                 "MAX_CURRENCY_EXPOSURE",
-                ecfg.max_currency_leverage * equity - sign * exposure.currency.get(inst.base_ccy, 0.0),
+                ecfg.max_currency_leverage * equity - exposure.worst_currency(inst.base_ccy, sign),
             )
         if inst.base_is_currency and inst.quote_ccy != account:
             cap_notional(
                 "currency_exposure",
                 "MAX_CURRENCY_EXPOSURE",
-                ecfg.max_currency_leverage * equity + sign * exposure.currency.get(inst.quote_ccy, 0.0),
+                ecfg.max_currency_leverage * equity - exposure.worst_currency(inst.quote_ccy, -sign),
             )
         cap_notional(
             "gross_exposure", "MAX_GROSS_EXPOSURE", ecfg.max_gross_leverage * equity - exposure.gross
         )
-        cap_notional("net_exposure", "MAX_NET_EXPOSURE", ecfg.max_net_leverage * equity - sign * exposure.net)
+        cap_notional(
+            "net_exposure", "MAX_NET_EXPOSURE", ecfg.max_net_leverage * equity - exposure.worst_net(sign)
+        )
         cap_notional(
             "margin",
             "MAX_MARGIN_UTILIZATION",
@@ -791,11 +846,16 @@ class RiskEngine:
         Portfolio risk is ``sqrt(r' C r)`` over signed risk-to-stop amounts.  Adding
         a trade of risk ``x`` gives ``x^2 + 2bx + c``, which is solved for the
         largest ``x`` that keeps the total under the limit.
+
+        A working entry may fill or not, and one that would offset the rest hedges
+        nothing until it does.  The portfolio room is therefore the smallest over
+        every combination of working entries filling.
         """
         cfg = self._risk.correlation
         legs = exposure.legs
+        count = len(legs)
         cluster = 0.0
-        b = 0.0
+        toward: list[float] = []  # each leg's risk as it stacks onto the new trade
         for leg in legs:
             rho = (
                 1.0
@@ -805,11 +865,12 @@ class RiskEngine:
             signed = rho * leg.direction * direction
             if abs(rho) >= cfg.cluster_threshold and signed > 0.0:
                 cluster += leg.risk
-            b += signed * leg.risk
-        c = 0.0
+            toward.append(signed * leg.risk)
+        cross = [[0.0] * count for _ in range(count)]
         for i, first in enumerate(legs):
-            c += first.risk * first.risk
-            for second in legs[i + 1 :]:
+            cross[i][i] = first.risk * first.risk
+            for j in range(i + 1, count):
+                second = legs[j]
                 rho = (
                     1.0
                     if first.symbol == second.symbol
@@ -817,10 +878,31 @@ class RiskEngine:
                         first.symbol, second.symbol, first.direction * second.direction
                     )
                 )
-                c += 2.0 * rho * first.direction * second.direction * first.risk * second.risk
+                cross[i][j] = cross[j][i] = (
+                    rho * first.direction * second.direction * first.risk * second.risk
+                )
+
+        def room(members: Sequence[int], limit: float) -> float:
+            if limit <= 0.0:
+                return 0.0
+            b = sum(toward[i] for i in members)
+            c = sum(cross[i][j] for i in members for j in members)
+            disc = b * b - c + limit * limit
+            return max(-b + math.sqrt(disc), 0.0) if disc >= 0.0 else 0.0
+
         limit = cfg.max_portfolio_risk_pct / 100.0 * equity
-        disc = b * b - c + limit * limit
-        portfolio_room = max(-b + math.sqrt(disc), 0.0) if disc >= 0.0 else 0.0
+        held = [i for i, leg in enumerate(legs) if not leg.pending]
+        working = [i for i, leg in enumerate(legs) if leg.pending]
+        if len(working) <= _MAX_ENUMERATED_PENDING:
+            portfolio_room = min(
+                room([*held, *filling], limit)
+                for size in range(len(working) + 1)
+                for filling in itertools.combinations(working, size)
+            )
+        else:
+            # Too many combinations to walk: charge each working entry as if it stacked fully
+            # on everything else, which no combination can exceed.
+            portfolio_room = room(held, limit - sum(legs[i].risk for i in working))
         cluster_room = cfg.max_cluster_risk_pct / 100.0 * equity - cluster
         return cluster_room, portfolio_room
 
@@ -856,11 +938,29 @@ class RiskEngine:
                 )
             inst = self._instruments[intent.symbol]
             part = inst.qty_floor(float(qty) * fraction)
-            if part < inst.qty_step:
+            if part < inst.min_qty:
                 return self._reject(
-                    intent, t, t.fail("position", "REDUCE_BELOW_STEP", "fraction rounds to zero"), equity
+                    intent,
+                    t,
+                    t.fail(
+                        "position",
+                        "REDUCE_BELOW_MINIMUM",
+                        "the fraction is less than one minimum lot",
+                        value=float(part),
+                        limit=float(inst.min_qty),
+                    ),
+                    equity,
                 )
-            qty = min(part, qty)
+            if qty - part < inst.min_qty:
+                # What is left could not be traded on its own: close it rather than strand it.
+                t.ok(
+                    "reduce_remainder",
+                    "the remainder would be below the minimum lot; closing in full",
+                    value=float(qty - part),
+                    limit=float(inst.min_qty),
+                )
+            else:
+                qty = part
         t.ok("position", "risk-reducing orders bypass entry gates", value=float(qty))
         return self._decision(
             intent,
@@ -888,6 +988,14 @@ class RiskEngine:
             return self._reject(intent, t, t.fail("data", "NO_QUOTE"), equity)
         if intent.stop_loss is None and intent.take_profit is None:
             return self._reject(intent, t, t.fail("intent", "NOTHING_TO_MODIFY"), equity)
+        for name, code, level in (
+            ("stop", "BAD_STOP", intent.stop_loss),
+            ("target", "BAD_TAKE_PROFIT", intent.take_profit),
+        ):
+            if level is not None and (not math.isfinite(level) or level <= 0.0):
+                return self._reject(
+                    intent, t, t.fail("intent", code, f"{name} {level} is not a price"), equity
+                )
         direction = 1 if pos.qty > ZERO else -1
         exit_price = quote.bid if direction > 0 else quote.ask
         min_distance = max(

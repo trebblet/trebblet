@@ -119,8 +119,8 @@ class LiveApp:
                 replay = _replay_data(config)
                 clock = VirtualClock(replay_start(config, replay), feed_cfg.speed)
                 speed = feed_cfg.speed
-            elif feed_cfg.type == "synthetic" and feed_cfg.speed != 1.0:
-                clock = VirtualClock(None, feed_cfg.speed)
+            elif feed_cfg.type == "synthetic" and (feed_cfg.speed != 1.0 or feed_cfg.start is not None):
+                clock = VirtualClock(feed_cfg.start, feed_cfg.speed)
                 speed = feed_cfg.speed
 
             store = Store(data_dir / config.persistence.sqlite_file)

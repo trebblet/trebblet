@@ -22,6 +22,9 @@ from tradesys.core.types import ClosedTrade, HaltClear, HaltLevel, HaltScope, Se
 from tradesys.data.sessions import TradingCalendar
 from tradesys.risk.halts import HaltRegistry
 
+#: Relative tolerance for "has the limit been reached" comparisons on floats.
+_EPS = 1e-9
+
 
 @dataclass(frozen=True, slots=True)
 class BreakerEvent:
@@ -39,7 +42,7 @@ class BreakerEvent:
 class _StrategyState:
     #: Cumulative net realised PnL in account currency.
     realized: float = 0.0
-    #: High-water mark of realised + unrealised PnL.
+    #: High-water mark of closed-trade PnL plus the PnL of open positions.
     peak: float = 0.0
     consecutive_losses: int = 0
     day_realized: float = 0.0
@@ -120,10 +123,14 @@ class BreakerMonitor:
         self,
         equity: float,
         now: datetime,
-        strategy_unrealized: Mapping[str, float] | None = None,
+        strategy_open_pnl: Mapping[str, float] | None = None,
         buckets: Mapping[str, float] | None = None,
     ) -> list[BreakerEvent]:
-        """Check account-level breakers; pass the two mappings to check strategies too."""
+        """Check account-level breakers; pass the two mappings to check strategies too.
+
+        ``strategy_open_pnl`` is each strategy's P&L on positions that are still open,
+        *including* what partial closes have realised (``Ledger.strategy_open_pnl``).
+        """
         events: list[BreakerEvent] = []
         day = self._calendar.trading_day(now)
         if self.trading_day is None:
@@ -163,14 +170,20 @@ class BreakerMonitor:
         limit = self.day_start_equity * self._cfg.daily_loss_pct / 100.0
         if self._cfg.daily_loss_amount is not None:
             limit = min(limit, self._cfg.daily_loss_amount)
-        if loss >= limit > 0.0 and self._halts.set(
-            daily_loss_key(self.book),
-            HaltLevel.HALT_ENTRIES_TODAY,
-            HaltScope.BOOK,
-            self.book,
-            f"daily loss {loss:.2f} reached the limit {limit:.2f}",
-            clear=HaltClear.NEXT_TRADING_DAY,
-            source="breakers",
+        # A loss of exactly the limit must trip it, whatever binary floating point makes of
+        # "2.2% of 100 000": compare with a tolerance far below one cent.
+        if (
+            limit > 0.0
+            and loss >= limit - _EPS * max(1.0, limit)
+            and self._halts.set(
+                daily_loss_key(self.book),
+                HaltLevel.HALT_ENTRIES_TODAY,
+                HaltScope.BOOK,
+                self.book,
+                f"daily loss {loss:.2f} reached the limit {limit:.2f}",
+                clear=HaltClear.NEXT_TRADING_DAY,
+                source="breakers",
+            )
         ):
             events.append(
                 BreakerEvent(
@@ -209,20 +222,20 @@ class BreakerMonitor:
                     )
                 )
 
-        if strategy_unrealized is not None and buckets is not None:
+        if strategy_open_pnl is not None and buckets is not None:
             for strategy_id in sorted(buckets):
                 events.extend(
                     self._check_strategy_drawdown(
-                        strategy_id, strategy_unrealized.get(strategy_id, 0.0), buckets[strategy_id]
+                        strategy_id, strategy_open_pnl.get(strategy_id, 0.0), buckets[strategy_id]
                     )
                 )
         return events
 
     def _check_strategy_drawdown(
-        self, strategy_id: str, unrealized: float, bucket: float
+        self, strategy_id: str, open_pnl: float, bucket: float
     ) -> list[BreakerEvent]:
         state = self._strategy(strategy_id)
-        total = state.realized + unrealized
+        total = state.realized + open_pnl
         state.peak = max(state.peak, total)
         limit = bucket * self._cfg.strategy.max_drawdown_pct / 100.0
         drawdown = state.peak - total
@@ -324,10 +337,10 @@ class BreakerMonitor:
         """Operator acknowledged the drawdown: restart the high-water mark here."""
         self.peak_equity = equity
 
-    def reset_strategy(self, strategy_id: str, unrealized: float = 0.0) -> None:
+    def reset_strategy(self, strategy_id: str, open_pnl: float = 0.0) -> None:
         state = self._strategy(strategy_id)
         state.consecutive_losses = 0
-        state.peak = state.realized + unrealized
+        state.peak = state.realized + open_pnl
 
     # -- persistence --------------------------------------------------------
 

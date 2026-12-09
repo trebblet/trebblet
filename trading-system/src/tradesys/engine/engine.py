@@ -742,7 +742,7 @@ class TradingEngine:
             for sid, profile in self.profiles.items():
                 if item == strategy_key(sid):
                     book = self.books[profile.book]
-                    book.breakers.reset_strategy(sid, float(book.ledger.strategy_unrealized(sid)))
+                    book.breakers.reset_strategy(sid, float(book.ledger.strategy_open_pnl(sid)))
             if self.halts.clear(item) is not None:
                 cleared.append(item)
         if cleared:

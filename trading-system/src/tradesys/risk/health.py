@@ -149,11 +149,22 @@ class StrategyHealthMonitor:
     def reasons(self, strategy_id: str) -> tuple[str, ...]:
         return self._record(strategy_id).reasons
 
-    def recent_slippage_pips(self, strategy_id: str) -> float | None:
-        window = self._record(strategy_id).window
-        if not window:
+    def recent_slippage_pips(
+        self, strategy_id: str, *, lookback_s: float | None = None, min_trades: int = 1
+    ) -> float | None:
+        """Mean adverse entry slippage of the strategy's latest trades; None without enough of them.
+
+        Fills that came in better than expected count as zero rather than offsetting
+        the bad ones.  With ``lookback_s`` only trades closed that recently count, so
+        a verdict based on this number expires by itself.
+        """
+        samples: list[TradeSample] = list(self._record(strategy_id).window)
+        if lookback_s is not None:
+            now = self._clock.now()
+            samples = [s for s in samples if (now - s.ts).total_seconds() <= lookback_s]
+        if len(samples) < max(min_trades, 1):
             return None
-        return statistics.fmean(max(s.slippage_pips, 0.0) for s in window)
+        return statistics.fmean(max(s.slippage_pips, 0.0) for s in samples)
 
     # -- scoring ------------------------------------------------------------
 
@@ -204,11 +215,11 @@ class StrategyHealthMonitor:
 
     def on_trade(self, trade: ClosedTrade) -> HealthTransition | None:
         """Score a closed trade; returns the state change it caused, if any."""
-        if not self._cfg.enabled:
-            return None
         record = self._record(trade.strategy_id)
         sample = TradeSample.of(trade, self._expected(trade.symbol))
-        record.window.append(sample)
+        record.window.append(sample)  # kept even when scoring is off: the slippage filter reads it
+        if not self._cfg.enabled:
+            return None
 
         if record.state is HealthState.QUARANTINED:
             return None  # only closing trades can arrive here; they do not lift a quarantine

@@ -53,7 +53,7 @@ from tradesys.portfolio.ledger import FillEffect, Ledger
 from tradesys.reconcile.reconciler import Reconciler, ReconcileReport
 from tradesys.risk.breakers import BreakerEvent, BreakerMonitor
 from tradesys.risk.correlation import CorrelationTracker
-from tradesys.risk.engine import RiskEngine, StrategyProfile
+from tradesys.risk.engine import RISK_ENGINE_ERROR, SLIPPAGE_TOO_HIGH, RiskEngine, StrategyProfile
 from tradesys.risk.halts import HaltRegistry
 from tradesys.risk.health import StrategyHealthMonitor
 
@@ -451,6 +451,25 @@ class Book:
         if not decision.approved:
             self.counters["rejected"] += 1
             log.info("intent rejected: %s", decision.reject_code, extra=self._ctx(intent))
+            if decision.reject_code == RISK_ENGINE_ERROR:
+                self._notify(
+                    Severity.CRITICAL,
+                    RISK_ENGINE_ERROR,
+                    f"{intent.strategy_id} {intent.intent_type.value} {intent.symbol} was refused because "
+                    f"the risk checks failed to run ({decision.reason}); positions keep their venue stops",
+                    strategy_id=intent.strategy_id,
+                    symbol=intent.symbol,
+                )
+            elif decision.reject_code == SLIPPAGE_TOO_HIGH:
+                filters = self._config.risk.filters
+                self._notify(
+                    Severity.WARNING,
+                    "SLIPPAGE_FILTER",
+                    f"{intent.strategy_id}: entries are being refused, its recent fills slipped more than "
+                    f"{filters.max_slippage_pips:g} pips on average; this lifts by itself once those fills "
+                    f"are older than {filters.slippage_lookback_hours:g} h",
+                    strategy_id=intent.strategy_id,
+                )
             if intent.intent_type is IntentType.ENTRY and self._config.alerts.rejections:
                 self._notify(
                     Severity.INFO,
@@ -498,9 +517,9 @@ class Book:
 
     def _check_breakers(self, now: datetime) -> None:
         equity = float(self.ledger.equity())
-        unrealized = {sid: float(self.ledger.strategy_unrealized(sid)) for sid in self.profiles}
+        open_pnl = {sid: float(self.ledger.strategy_open_pnl(sid)) for sid in self.profiles}
         buckets = {sid: equity * profile.capital_weight for sid, profile in self.profiles.items()}
-        for event in self.breakers.on_equity(equity, now, unrealized, buckets):
+        for event in self.breakers.on_equity(equity, now, open_pnl, buckets):
             self._on_breaker(event)
         self._day_end = self._calendar.next_rollover(now)
 

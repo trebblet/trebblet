@@ -353,8 +353,11 @@ class LiveRunner:
         except OSError as exc:
             # The watchdog will see the heartbeat go stale; say why in the log as well.
             log.error("cannot write heartbeat %s: %s", self.heartbeat_path, exc)
-        if force or now - self._last_hb_row >= cfg.persistence.heartbeat_row_s:
-            self._last_hb_row = now
+        # The stored row is how the next start learns where this run's clock had got to, so
+        # its interval is measured in market time (the same thing unless the clock is accelerated).
+        market = self.clock.monotonic()
+        if force or market - self._last_hb_row >= cfg.persistence.heartbeat_row_s:
+            self._last_hb_row = market
             self.engine.store.record_heartbeat(self.clock.now(), payload)
 
     async def _on_timer(self) -> None:
@@ -525,6 +528,8 @@ class LiveRunner:
             await self.feed.close()
         try:
             if self.engine.running:
+                with contextlib.suppress(Exception):
+                    self._beat(force=True)  # leave the final clock reading for the next start
                 await asyncio.wait_for(self.engine.shutdown(reason), timeout=30.0)
             else:  # start-up never completed: just let go of the venue connections
                 for book in self.engine.books.values():

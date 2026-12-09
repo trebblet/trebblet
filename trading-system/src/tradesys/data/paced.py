@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from datetime import datetime, timedelta
 from itertools import pairwise
 
-from tradesys.config.schema import AppConfig
+from tradesys.config.schema import PACED_QUOTES_PER_REAL_SECOND, AppConfig
 from tradesys.core.clock import Clock
 from tradesys.core.errors import ConfigError
 from tradesys.core.instruments import Instrument
@@ -34,9 +34,6 @@ from tradesys.data.synthetic import SyntheticMarket, quote_from_mid
 #: (open time, close time, the closed bars of that interval - empty while the market is shut).
 Interval = tuple[datetime, datetime, list[Bar]]
 Sleep = Callable[[float], Awaitable[None]]
-
-#: Never emit more than this many quotes per symbol per *real* second.
-_MAX_QUOTES_PER_REAL_SECOND = 50.0
 
 
 def intrabar_path(bar: Bar, steps: int) -> list[float]:
@@ -83,7 +80,7 @@ class PacedBarFeed:
         self._timeframe = timeframe
         self._clock = clock
         self._speed = speed
-        self._spacing = max(quote_spacing_s, speed / _MAX_QUOTES_PER_REAL_SECOND)
+        self._spacing = max(quote_spacing_s, speed / PACED_QUOTES_PER_REAL_SECOND)
         self._spread = spread
         self._precision = dict(precision)
         self._sleep = sleep

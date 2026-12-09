@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 import zoneinfo
-from datetime import date, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
@@ -186,6 +186,11 @@ class GuardConfig(_Model):
     feed_recovery_s: float = Field(default=15.0, ge=0.0)
 
 
+#: The paced (synthetic / replay) feeds never quote a symbol more often than this per
+#: *real* second, so the faster the market runs, the sparser its quotes in market time.
+PACED_QUOTES_PER_REAL_SECOND = 50.0
+
+
 class FeedConfig(_Model):
     type: Literal["oanda", "synthetic", "replay"] = "synthetic"
     quote_poll_interval_s: float = Field(default=1.0, gt=0.0)
@@ -197,6 +202,9 @@ class FeedConfig(_Model):
     seed: int = 7
     #: synthetic / replay feeds: market seconds per real second (1 = real time).
     speed: float = Field(default=1.0, gt=0.0, le=600.0)
+    #: synthetic feed: the instant its market starts at (default: now).  A fixed start makes
+    #: a demo or soak run repeatable; such a run needs a fresh ``system.data_dir`` each time.
+    start: datetime | None = None
     #: replay feed: directory of ``<SYMBOL>_<TIMEFRAME>.csv`` files
     path: Path | None = None
     #: oanda feed: where prices come from.  Market data only needs a practice token, so
@@ -208,10 +216,22 @@ class FeedConfig(_Model):
     _v_account = field_validator("account_id_env")(_check_env_name)
     _v_token = field_validator("token_env")(_check_env_name)
 
+    @property
+    def quote_spacing_s(self) -> float:
+        """Market seconds between two quotes of one symbol, as this feed delivers them."""
+        if self.type == "oanda":
+            return self.quote_poll_interval_s
+        return max(self.quote_poll_interval_s, self.speed / PACED_QUOTES_PER_REAL_SECOND)
+
     @model_validator(mode="after")
     def _v_source(self) -> Self:
         if self.type == "replay" and self.path is None:
             raise ValueError("a replay feed needs data.feed.path (a directory of bar files)")
+        if self.start is not None:
+            if self.type != "synthetic":
+                raise ValueError("data.feed.start only applies to the synthetic feed")
+            if self.start.tzinfo is None:
+                raise ValueError("data.feed.start needs a UTC offset, e.g. 2026-03-10T09:00:00Z")
         return self
 
 
@@ -462,7 +482,11 @@ class ExecutionFilterConfig(_Model):
     max_quote_age_ms: int = Field(default=5_000, gt=0)
     #: Maximum age of the decision bar when an entry is evaluated.
     max_intent_age_ms: int = Field(default=20_000, gt=0)
+    #: A strategy whose recent entries slipped more than this on average gets no new entries...
     max_slippage_pips: float = Field(default=3.0, gt=0.0)
+    #: ...judged on at least this many trades closed within the lookback, after which it may try again.
+    slippage_min_trades: int = Field(default=3, ge=1)
+    slippage_lookback_hours: float = Field(default=24.0, gt=0.0)
 
 
 class ThrottleConfig(_Model):
@@ -893,6 +917,20 @@ class AppConfig(_Model):
                         f"books.{mode.value} points at a real venue but data.feed.type is "
                         f"{self.data.feed.type!r}: real orders may only be driven by the venue's own prices"
                     )
+        spacing_ms = self.data.feed.quote_spacing_s * 1000.0
+        freshness = min(self.risk.filters.max_quote_age_ms, self.data.guard.max_feed_age_ms)
+        if spacing_ms * 2.0 > freshness:
+            hint = (
+                f"lower data.feed.speed to {int(freshness / 2000.0 * PACED_QUOTES_PER_REAL_SECOND)} or less"
+                if spacing_ms > self.data.feed.quote_poll_interval_s * 1000.0
+                else "poll more often"
+            )
+            errors.append(
+                f"the feed delivers a quote every {spacing_ms / 1000.0:g} market seconds, too sparse for "
+                f"the {freshness} ms freshness limits (risk.filters.max_quote_age_ms, "
+                f"data.guard.max_feed_age_ms): entries would be refused as stale. Either {hint}, or raise "
+                "both limits for this run"
+            )
         if self.risk.correlation.enabled and self.risk.correlation.timeframe not in active:
             errors.append("risk.correlation.timeframe is not produced by data")
         for group in self.risk.exposure.max_group_leverage:

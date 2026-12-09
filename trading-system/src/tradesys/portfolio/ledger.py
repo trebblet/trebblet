@@ -94,6 +94,20 @@ class Ledger:
                 total += pos.unrealized_pnl
         return total
 
+    def strategy_open_pnl(self, strategy_id: str) -> Decimal:
+        """Everything the strategy's open positions have made or lost so far, net of fees.
+
+        Unlike :meth:`strategy_unrealized` this includes what partial closes have already
+        realised.  That part reaches the closed-trade totals only when the position is
+        flat, so a drawdown measure built on unrealised P&L alone would read a banked
+        profit as a loss and would not see a loss that was cut in half.
+        """
+        total = ZERO
+        for (sid, _sym), pos in self.positions.items():
+            if sid == strategy_id:
+                total += pos.unrealized_pnl + pos.realized_pnl - pos.fees
+        return total
+
     def notional_account(self, symbol: str, qty: Decimal, price: Decimal) -> Decimal:
         """Absolute notional of ``qty`` at ``price`` in the account currency."""
         inst = self._instruments[symbol]
@@ -120,8 +134,10 @@ class Ledger:
 
         if pos.qty == ZERO or sign(pos.qty) == sign(signed):
             self._increase(pos, fill, order, inst, signed)
+            self._revalue(pos, inst)
         else:
-            closed_qty = min(fill.qty, abs(pos.qty))
+            held = abs(pos.qty)
+            closed_qty = min(fill.qty, held)
             direction = sign(pos.qty)
             pnl_quote = closed_qty * (fill.price - pos.avg_price) * direction * inst.contract_size
             realized = self._fx.to_account_decimal(pnl_quote, inst.quote_ccy)
@@ -147,6 +163,10 @@ class Ledger:
                     )
                     pos = flipped
                     opened = True
+            else:
+                # What was closed is in cash now; it must leave the open P&L in the same step,
+                # or equity counts it twice until the next quote.
+                self._revalue(pos, inst, scale=abs(pos.qty) / held)
 
         if commission != ZERO and pos is not None:
             pos.fees += commission
@@ -208,6 +228,27 @@ class Ledger:
             # Without a conversion rate the R-multiple reads 0; accounting is unaffected.
             with contextlib.suppress(ConversionUnavailable):
                 pos.initial_risk += self._fx.to_account_decimal(risk_quote, inst.quote_ccy)
+
+    def _revalue(self, pos: Position, inst: Instrument, scale: Decimal | None = None) -> None:
+        """Bring unrealised P&L in line with a quantity or average price that just changed.
+
+        The position is revalued at its last mark.  Before the first mark (or without a
+        conversion rate) the previous figure is scaled by ``scale``, the fraction of the
+        position that remains, when one is given.
+        """
+        if pos.qty == ZERO:
+            pos.unrealized_pnl = ZERO
+            return
+        if pos.mark_price is not None:
+            pnl_quote = pos.qty * (pos.mark_price - pos.avg_price) * inst.contract_size
+            try:
+                pos.unrealized_pnl = self._fx.to_account_decimal(pnl_quote, inst.quote_ccy)
+            except ConversionUnavailable:
+                pass
+            else:
+                return
+        if scale is not None:
+            pos.unrealized_pnl *= scale
 
     def _close(self, pos: Position, ts: datetime, inst: Instrument) -> ClosedTrade:
         entry_price = pos.entry_notional / pos.entry_qty if pos.entry_qty else ZERO
@@ -286,8 +327,12 @@ class Ledger:
             return
         if qty == ZERO:
             del self.positions[key]
-        else:
-            pos.qty = qty
+            return
+        scale = abs(qty) / abs(pos.qty) if pos.qty != ZERO and sign(qty) == sign(pos.qty) else None
+        pos.qty = qty
+        inst = self._instruments.get(symbol)
+        if inst is not None:
+            self._revalue(pos, inst, scale=scale)
 
     def restore(self, cash: Decimal, positions: list[Position]) -> None:
         """Load persisted state at startup."""
