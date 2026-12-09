@@ -554,6 +554,8 @@ class ExecutionConfig(_Model):
     rate_limit: RateLimitConfig = RateLimitConfig()
     #: Default lifetime of a resting (limit / stop) entry order.
     entry_ttl_s: int = Field(default=900, gt=0)
+    #: Time in force of market orders: fill completely or not at all, or fill what is there.
+    market_tif: Literal["FOK", "IOC"] = "FOK"
     #: A market order still unfilled after this long is cancelled as dead.
     market_order_timeout_s: int = Field(default=30, gt=0)
     #: An order stuck in PENDING_SUBMIT this long is resolved against the venue.

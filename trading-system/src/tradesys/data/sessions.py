@@ -165,6 +165,17 @@ class TradingCalendar:
         """Trading date of ``ts``: the local date on which its trading day *ends*."""
         return self.next_rollover(ts).astimezone(self._rollover_tz).date()
 
+    def financing_days(self, rollover_ts: datetime) -> int:
+        """Days of financing charged at a rollover instant (spot FX settles T+2).
+
+        Nothing on weekend rollovers; three days on Wednesday's, which carries the
+        position across the weekend.
+        """
+        weekday = rollover_ts.astimezone(self._rollover_tz).weekday()
+        if weekday >= 5:
+            return 0
+        return 3 if weekday == 2 else 1
+
     def in_rollover_blackout(self, ts: datetime) -> bool:
         before = timedelta(minutes=self._cfg.rollover_blackout_before_min)
         after = timedelta(minutes=self._cfg.rollover_blackout_after_min)
