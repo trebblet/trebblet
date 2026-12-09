@@ -29,6 +29,7 @@ from tradesys.core.types import (
     Timeframe,
     TradeIntent,
 )
+from tradesys.data.market_state import MarketState
 from tradesys.data.sessions import TradingCalendar
 from tradesys.execution.broker.base import CashEvent
 from tradesys.execution.broker.paper import PaperBroker
@@ -37,6 +38,7 @@ from tradesys.execution.oms import OrderManager
 from tradesys.persistence.journal import JournalRecord
 from tradesys.persistence.store import Store
 from tradesys.portfolio.ledger import FillEffect, Ledger
+from tradesys.reconcile.reconciler import Reconciler
 from tradesys.risk.halts import HaltRegistry
 
 BOOK = "paper"
@@ -136,6 +138,21 @@ class Rig:
             listener=self.listener,
             sleep=nosleep,
         )
+        self.market = MarketState(self.instruments, self.fx, 500)
+        self.reconciler = Reconciler(
+            book=BOOK,
+            prefix="ts",
+            cfg=self.config.reconciliation,
+            gateway=self.gateway,
+            oms=self.oms,
+            ledger=self.ledger,
+            instruments=self.instruments,
+            market=self.market,
+            journal=self.journal,
+            clock=self.clock,
+            halts=self.halts,
+            listener=self.listener,
+        )
         self._bar = 0
 
     # -- market -------------------------------------------------------------
@@ -146,7 +163,7 @@ class Rig:
         inst = self.instruments[symbol]
         ask = round(bid + float(inst.pip_size), 6) if ask is None else ask
         q = Quote(symbol, self.clock.now(), bid, ask)
-        self.fx.update(symbol, q.mid)
+        self.market.on_quote(q, self.clock.now())
         self.broker.on_quote(q)
         await self.oms.poll_activity()
         self.ledger.mark(q)

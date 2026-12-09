@@ -939,6 +939,54 @@ class OrderManager:
             elif order.status is OrderStatus.PENDING_SUBMIT:
                 await self._resolve_unknown(order)
 
+    # ------------------------------------------------------------------
+    # reconciliation hooks (the only sanctioned ways to contradict the ledger)
+    # ------------------------------------------------------------------
+
+    def force_position(self, strategy_id: str, symbol: str, qty: Decimal, reason: str) -> None:
+        """Overwrite a position quantity that the venue has disproved."""
+        key: PositionKey = (strategy_id, symbol)
+        before = self._ledger.positions.get(key)
+        if before is None:
+            return
+        self._journal.append(
+            "POSITION_ADJUSTMENT",
+            {
+                "book": self.book,
+                "kind": "force_qty",
+                "strategy_id": strategy_id,
+                "symbol": symbol,
+                "from": before.qty,
+                "to": qty,
+                "reason": reason,
+            },
+        )
+        self._ledger.force_position_qty(strategy_id, symbol, qty)
+        after = self._ledger.positions.get(key)
+        if after is None:
+            self._store.delete_position(self.book, strategy_id, symbol)
+            self._unprotected.pop(key, None)
+        else:
+            after.updated_ts = self._now()
+            self._store.save_position(after)
+        self._dirty.add(key)
+
+    def adjust_cash(self, amount: Decimal, reason: str) -> None:
+        """Book a cash correction established by reconciliation."""
+        self._journal.append("CASH_ADJUSTMENT", {"book": self.book, "amount": amount, "reason": reason})
+        self._ledger.adjust_cash(amount)
+        self.persist_ledger()
+
+    def adopt_venue_state(self, order_id: str, seen: BrokerOrder | None) -> None:
+        """Align a locally-working order with what the venue says about it."""
+        order = self._orders.get(order_id)
+        if order is None:
+            return
+        if seen is None:
+            self._finish(order, OrderStatus.CANCELED, "not found at venue")
+        else:
+            self._adopt(order, seen)
+
     def adopt_orphan(self, symbol: str, qty: Decimal, price: Decimal, reason: str) -> Position:
         """Reconciliation only: take ownership of venue exposure nobody accounts for.
 
