@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import dataclasses
 import json
+import logging
 import os
 import re
 import sys
@@ -266,6 +267,15 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _research_logging(level: str) -> None:
+    """A research run prints a report.  What the simulated engine warns about on the way
+    (halts raised, orders rejected) is the simulation doing its job, and is in the report
+    and the journal; on the terminal it is shown only on request."""
+    logging.getLogger("tradesys").setLevel(level)
+    if logging.getLevelName(level) < logging.WARNING:
+        logging.basicConfig(level=level, format="%(levelname)s %(name)s: %(message)s")
+
+
 def _load_bars(config: AppConfig, directory: Path | None) -> dict[str, list[Bar]]:
     from tradesys.data.replay import load_directory
 
@@ -294,6 +304,7 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     from tradesys.backtest.runner import run_backtest
 
     config = load_config(args.config)
+    _research_logging(args.log_level)
     data = _load_bars(config, args.data)
     result = asyncio.run(
         run_backtest(
@@ -317,6 +328,7 @@ def cmd_walk_forward(args: argparse.Namespace) -> int:
     from tradesys.backtest.walkforward import WalkForwardSpec, render_walk_forward, walk_forward
 
     config = load_config(args.config)
+    _research_logging(args.log_level)
     spec = WalkForwardSpec.load(args.spec)
     data = _load_bars(config, args.data)
     result = asyncio.run(walk_forward(config, data, spec, start=args.start, end=args.end))
@@ -795,6 +807,14 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=func)
         return p
 
+    def research_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--log-level",
+            default="ERROR",
+            choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+            help="what the simulated engine logs to the terminal (default: errors only)",
+        )
+
     def logging_args(p: argparse.ArgumentParser) -> None:
         p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
         p.add_argument("--log-format", default="json", choices=["json", "text"])
@@ -813,6 +833,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, help="write summary.json, report.txt, trades.csv, equity_*.csv here")
     p.add_argument("--journal", action="store_true", help="also keep the run's audit journal under --out")
     p.add_argument("--full-stage", action="store_true", help="ignore guarded-stage scaling (research)")
+    research_args(p)
 
     p = add("walk-forward", cmd_walk_forward, "rolling parameter selection scored on unseen data")
     p.add_argument("--spec", type=Path, required=True, help="walk-forward study (YAML)")
@@ -820,6 +841,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--start", type=_timestamp)
     p.add_argument("--end", type=_timestamp)
     p.add_argument("--out", type=Path)
+    research_args(p)
 
     p = add("gen-data", cmd_gen_data, "write synthetic bar files (for exercising the machinery only)")
     p.add_argument("--out", type=Path, required=True)

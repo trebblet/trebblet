@@ -8,6 +8,7 @@ the end drives a real watchdog and engine process through the whole operator cyc
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import socket
@@ -104,8 +105,11 @@ class Cli:
 
 
 @pytest.fixture
-def cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Cli:
-    return Cli(tmp_path, capsys)
+def cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Iterator[Cli]:
+    logger = logging.getLogger("tradesys")
+    level = logger.level  # research commands turn the engine's terminal logging down
+    yield Cli(tmp_path, capsys)
+    logger.setLevel(level)
 
 
 class EngineApi(RecordingApi):
@@ -312,6 +316,22 @@ def test_a_backtest_writes_its_report_and_an_audit_journal_that_verifies(cli, ba
     code, out, _err = cli.raw("verify-journal", "--dir", str(out_dir / "journal"))
     assert code == EXIT_OK and "hash chain intact" in out
     assert not cli.data_dir.exists()  # research never touches the live data directory
+
+
+def test_a_research_run_keeps_the_simulated_engines_warnings_off_the_terminal(cli, bars, caplog):
+    """The report is the output.  Halts raised inside the simulation are in it and in the journal."""
+
+    def trip_easily(raw: dict[str, Any]) -> None:
+        raw.setdefault("risk", {}).setdefault("breakers", {})["strategy"] = {"max_consecutive_losses": 1}
+
+    cli.configure(trip_easily)
+    argv = ["backtest", "--data", str(bars), "--start", "2026-03-10"]
+    code, out, _err = cli.run(*argv)
+    assert code == EXIT_OK and "STRATEGY" in out
+    assert [r for r in caplog.records if r.name.startswith("tradesys") and r.levelno < logging.ERROR] == []
+    code, _out, _err = cli.run(*argv, "--log-level", "WARNING")
+    assert code == EXIT_OK
+    assert any("halt raised" in record.getMessage() for record in caplog.records)  # shown when asked for
 
 
 def test_the_same_backtest_twice_ends_on_the_same_journal_hash(cli, bars):
