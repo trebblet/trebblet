@@ -1,0 +1,38 @@
+# Walk-forward study - example.
+#
+#     tradesys walk-forward -c config/system.yaml --spec config/walk_forward.example.yaml \
+#         --data data --out var/research/wf-trend
+#
+# For each fold, every candidate parameter set is backtested on the training window,
+# the best one by `objective` is selected, and that selection is then traded on the
+# following, unseen test window.  Only the test windows count.  Every run goes
+# through the production engine, so costs, risk limits, breakers and health scoring
+# are in force while parameters are being chosen.
+#
+# Keep the grid small.  Every extra candidate is another chance to fit noise; the
+# report's walk-forward efficiency (out-of-sample / in-sample expectancy) is what
+# tells you how much of a fitted edge survived data it had not seen.
+
+train_days: 30
+test_days: 10
+# step_days: 10            # distance between fold starts (default: test_days)
+
+# expectancy_r | profit_factor | net_pnl
+objective: expectancy_r
+
+# A candidate with fewer training trades than this cannot be selected; when none
+# qualifies, the parameters from the configuration are kept for that fold.
+min_trades: 10
+
+# Upper bound on the size of one strategy's grid (the study is refused above it).
+max_candidates_per_strategy: 64
+
+# strategy id -> parameter -> candidate values.  Strategies that are not listed
+# run with their configured parameters throughout.
+grid:
+  trend_h1:
+    entry_channel: [20, 40, 55]
+    stop_atr_mult: [2.0, 2.5, 3.0]
+  meanrev_m15:
+    entry_z: [1.75, 2.0, 2.5]
+    max_hold_bars: [24, 48]

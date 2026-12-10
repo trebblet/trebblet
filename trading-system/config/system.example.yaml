@@ -1,0 +1,521 @@
+# tradesys - configuration and risk policy example
+# =============================================================================
+#
+# Copy this file to config/system.yaml (ignored by git) and edit the copy:
+#
+#     cp config/system.example.yaml config/system.yaml
+#     tradesys validate-config -c config/system.yaml
+#
+# As written it needs no account and no credentials: three strategies trade four
+# currency pairs on a synthetic market, in the paper and shadow books only.  The
+# places to change for a real venue are marked "REAL VENUE".
+#
+# Rules of this file
+#   * Unknown keys, repeated keys and out-of-range values are refused at start-up
+#     (exit status 78).  Nothing is guessed and nothing is silently ignored.
+#   * Every value shown is either the built-in default or a deliberate choice for
+#     this example; a section you delete falls back to its defaults.
+#   * Relative paths are resolved against the directory this file is in.
+#   * Secrets never go in here.  The file names the *environment variables* that
+#     hold them (see .env.example).
+#   * `tradesys reload` applies changes to risk, alerts, news, rollout and the
+#     per-strategy tuning fields without a restart.  A reload that touches anything
+#     else is refused as a whole and the running configuration stays in force.  One
+#     that loosens a limit is applied, and reported as LOOSENED in the journal and
+#     in a warning alert, so that a relaxed limit is never a silent event.
+
+system:
+  name: tradesys-example
+  account_currency: USD
+  # State database, audit journal, heartbeat, engine lock and the kill-switch file.
+  # One engine per directory: a second instance refuses to start (exit status 75).
+  data_dir: ../var
+  # Prefix of every client order id.  It is how the system recognises its own
+  # orders at the venue: two engines on one account need different prefixes, and
+  # the prefix must not change while orders or positions are open.
+  client_id_prefix: ts
+  # Trading-day boundary: daily loss limits, entry counters and the end-of-day
+  # summary all roll over here.  17:00 New York is the FX convention.
+  rollover:
+    time: "17:00"
+    tz: America/New_York
+  # Fallback conversion rates, used only when no instrument below provides the
+  # pair (for example an account currency none of the traded pairs contains).
+  static_fx_rates: {}
+
+# -----------------------------------------------------------------------------
+# Instruments
+# -----------------------------------------------------------------------------
+# `sim` is the cost model of the simulated venue.  It prices every paper and
+# shadow fill and every backtest, so keep it at or above what the real venue
+# charges: optimistic costs here are the usual way a backtest lies.
+# The swap figures below are placeholders - take them from your broker's
+# financing table.
+instruments:
+  - symbol: EUR_USD
+    pip_size: "0.0001"
+    price_precision: 5
+    qty_step: 1
+    min_qty: 1
+    max_qty: 5000000
+    margin_rate: "0.02"            # 50:1
+    group: usd_majors              # exposure is also capped per group (risk.exposure)
+    sim:
+      spread_pips: 0.8
+      slippage_pips: 0.2           # adverse, on market and stop fills
+      commission_per_million: 0.0  # per side; 0 for a spread-only account
+      swap_long_pips: -0.6
+      swap_short_pips: 0.2
+      rollover_spread_mult: 3.0    # backtests widen the spread around the rollover
+  - symbol: GBP_USD
+    pip_size: "0.0001"
+    price_precision: 5
+    margin_rate: "0.02"
+    group: usd_majors
+    max_spread_pips: 3.0           # per-symbol override of risk.filters.max_spread_pips
+    sim: {spread_pips: 1.2, slippage_pips: 0.3, swap_long_pips: -0.4, swap_short_pips: 0.1}
+  - symbol: AUD_USD
+    pip_size: "0.0001"
+    price_precision: 5
+    margin_rate: "0.03"
+    group: usd_majors
+    sim: {spread_pips: 1.0, slippage_pips: 0.2, swap_long_pips: -0.3, swap_short_pips: 0.1}
+  - symbol: USD_JPY
+    pip_size: "0.01"
+    price_precision: 3
+    margin_rate: "0.02"
+    group: jpy
+    sim: {spread_pips: 1.0, slippage_pips: 0.2, swap_long_pips: 0.9, swap_short_pips: -1.4}
+
+# -----------------------------------------------------------------------------
+# Market data
+# -----------------------------------------------------------------------------
+data:
+  # The feed delivers quotes and closed bars of the base timeframe; every other
+  # timeframe is aggregated from it, so all strategies see one consistent tape.
+  base_timeframe: M5
+  timeframes: [M15, H1]
+  history_bars: 3000               # bars kept in memory per symbol and timeframe
+  # Base bars replayed through indicators, regimes and strategies before the first
+  # decision.  5,000 M5 bars are roughly 17 trading days - enough for the H1
+  # volatility ranking below (regime.percentile_min_obs) to have its history.
+  warmup_base_bars: 5000
+
+  # Integrity guard: applied to every quote and bar before anything else sees it.
+  guard:
+    max_feed_age_ms: 5000          # older quotes are dropped as stale
+    max_clock_skew_ms: 2000        # events stamped in the future are rejected
+    max_bar_delay_ms: 30000        # a bar this late updates history but triggers no decision
+    spike_min_pct: 1.0             # a tick has to move at least this far to count as a spike...
+    spike_scale_mult: 15.0         # ...and this many times the recent tick-to-tick scale
+    spike_confirm_ticks: 3         # consistent ticks that turn a "spike" into the new level
+    spike_reset_gap_s: 600
+    bar_spike_min_pct: 4.0
+    bar_spike_scale_mult: 30.0
+    max_spread_pips_hard: 200.0    # wider than this is corrupt data, not illiquidity
+    max_gap_bars: 2                # more missing bars than this is a feed gap...
+    gap_recovery_bars: 6           # ...and the symbol opens no risk until this many clean bars
+    stale_feed_halt_s: 20          # no quote for this long (market open) halts the symbol
+    feed_recovery_s: 15            # healthy feed needed before that halt clears itself
+
+  feed:
+    # synthetic: a seeded random market, for demonstrations and soak tests.
+    # replay:    bars from `path` (a directory of <SYMBOL>_<TIMEFRAME>.csv files).
+    # oanda:     OANDA v20 prices (REAL VENUE).  Market data only needs a practice
+    #            token, so paper and shadow books can run on real prices with no
+    #            live account at all.
+    type: synthetic
+    seed: 7
+    # Market seconds per real second (synthetic and replay only; 1 = real time).
+    # Faster markets quote more sparsely, so above 125 the freshness limits have to
+    # be raised for the run - validate-config says by how much.
+    speed: 1.0
+    # start: "2026-03-10T09:00:00Z" # synthetic only: a fixed start makes a run repeatable,
+    #                               # and such a run needs a fresh system.data_dir each time
+    quote_poll_interval_s: 1.0
+    bar_poll_delay_s: 1.5          # wait after a bar boundary before asking for the candle
+    bar_poll_timeout_s: 45         # give up on a candle after this long (raises a feed gap)
+    # REAL VENUE:
+    # type: oanda
+    # environment: practice        # practice | live
+    # account_id_env: OANDA_ACCOUNT_ID
+    # token_env: OANDA_API_TOKEN
+
+# -----------------------------------------------------------------------------
+# Regime classification (per symbol and timeframe, on closed bars only)
+# -----------------------------------------------------------------------------
+#   TREND_HIGH_VOL / TREND_LOW_VOL   ADX at or above trend_adx_enter
+#   RANGE_BOUND                      ADX at or below trend_adx_exit
+#   CHOP_NO_TRADE                    dead or extreme volatility without a trend, or a
+#                                    spread too wide for the volatility on offer
+#   NEWS_BLACKOUT                    inside a calendar window (see `news`)
+# A strategy only receives entry authority in the regimes it allows.
+regime:
+  adx_period: 14
+  atr_period: 14
+  percentile_lookback: 500         # window over which today's volatility is ranked
+  percentile_min_obs: 100
+  realized_vol_period: 48
+  trend_adx_enter: 25.0
+  trend_adx_exit: 20.0             # between the two, the previous regime is kept
+  high_vol_percentile: 0.70
+  dead_vol_percentile: 0.05
+  extreme_vol_percentile: 0.98
+  confirm_bars: 2                  # bars a new regime must persist before it takes over
+  max_spread_atr_ratio: 0.25
+
+# -----------------------------------------------------------------------------
+# Trading hours
+# -----------------------------------------------------------------------------
+sessions:
+  sessions:
+    sydney:   {start: "07:00", end: "16:00", tz: Australia/Sydney}
+    tokyo:    {start: "09:00", end: "18:00", tz: Asia/Tokyo}
+    london:   {start: "08:00", end: "17:00", tz: Europe/London}
+    new_york: {start: "08:00", end: "17:00", tz: America/New_York}
+  week_open:  {day: sun, time: "17:00", tz: America/New_York}
+  week_close: {day: fri, time: "17:00", tz: America/New_York}
+  open_buffer_min: 30              # no entries right after the weekly open
+  close_buffer_min: 60             # none just before the weekly close
+  rollover_blackout_before_min: 10 # none around the daily rollover, when spreads blow out
+  rollover_blackout_after_min: 20
+  holidays: []                     # dates (rollover time zone) treated as market closed
+
+# High-impact economic events.  No entries in a currency from `before_min` before
+# to `after_min` after each event that names it; exits are never blocked.
+news:
+  calendar_file: calendar.example.yaml
+  before_min: 15
+  after_min: 15
+  impacts: [high]
+  # Once the calendar's valid_until has passed: ignore | alert | halt_entries.
+  # A hands-free system should not trade through events it cannot see:
+  # use halt_entries once you maintain a real calendar.
+  stale_policy: alert
+
+# -----------------------------------------------------------------------------
+# Strategies
+# -----------------------------------------------------------------------------
+# A strategy only proposes.  It emits trade intents; the risk engine of its book
+# decides whether anything is sent, and how large.
+#
+#   mode            shadow (default) | paper | live - which book it trades in
+#   stage           guarded (default) | full        - authority inside the live book
+#   symbols         symbol -> weight in (0, 1]; scales per-trade risk and the notional bucket
+#   capital_weight  share of the book's equity that is this strategy's capital bucket;
+#                   the enabled strategies of one book may not sum to more than 1
+#   cooldown        pause after a stop-out or an exit before the next entry
+#   allowed_regimes / allowed_sessions   override the strategy class defaults
+#
+# Promotion is a deliberate edit of `mode` / `stage`, made on the evidence that
+# `tradesys promotion-check` prints (see `rollout` at the end of this file).
+strategies:
+  # Trend following: Donchian breakout in the direction of the EMA trend, ATR stop,
+  # trailing exit.  Wants a trending market; stands aside otherwise.
+  - id: trend_h1
+    type: trend_following
+    mode: paper
+    timeframe: H1
+    symbols: {EUR_USD: 1.0, GBP_USD: 1.0, AUD_USD: 0.75, USD_JPY: 1.0}
+    capital_weight: 0.5
+    risk_per_trade_pct: 0.5        # of the bucket: 0.25 % of equity here
+    max_positions: 3
+    cooldown: {bars_after_stop: 4, seconds_after_stop: 0, bars_after_exit: 1}
+    allowed_regimes: [TREND_HIGH_VOL, TREND_LOW_VOL]
+    params:
+      entry_channel: 40
+      exit_channel: 20
+      ema_fast: 20
+      ema_slow: 60
+      atr_period: 14
+      stop_atr_mult: 2.5
+      trail_atr_mult: 3.0
+      trail_step_atr: 0.25         # the stop is re-issued only for an improvement this large
+
+  # Mean reversion: fades a stretched close back to its rolling mean - target at the
+  # mean, ATR stop, time stop, and out when a trend develops against the position.
+  # The opposite personality: it only trades a range-bound market.
+  - id: meanrev_m15
+    type: mean_reversion
+    mode: paper
+    timeframe: M15
+    regime_timeframe: H1           # the H1 regime decides whether this is a range
+    symbols: {EUR_USD: 1.0, AUD_USD: 1.0, USD_JPY: 0.5}
+    capital_weight: 0.3
+    risk_per_trade_pct: 0.4
+    max_positions: 2
+    cooldown: {bars_after_stop: 8, seconds_after_stop: 0, bars_after_exit: 2}
+    allowed_regimes: [RANGE_BOUND]
+    allowed_sessions: [london, new_york]
+    params:
+      lookback: 40
+      entry_z: 2.0
+      exit_z: 0.25
+      rsi_period: 14
+      rsi_oversold: 30
+      rsi_overbought: 70
+      atr_period: 14
+      stop_atr_mult: 2.0
+      min_reward_atr: 0.5          # skip the trade when the mean is closer than this
+      max_hold_bars: 48
+      entry_order: limit           # rest at the signal bar's close instead of crossing the spread
+      limit_ttl_bars: 2
+
+  # Session breakout: one attempt a day at the break of the overnight range.
+  # New here, so it starts where every strategy starts: in shadow, where it is
+  # measured on the same prices and costs but can never send an order.
+  - id: london_breakout
+    type: session_breakout
+    mode: shadow
+    timeframe: M15
+    symbols: {GBP_USD: 1.0, EUR_USD: 1.0}
+    capital_weight: 0.5
+    max_positions: 2
+    params:
+      tz: Europe/London
+      range_start: "00:00"
+      range_end: "08:00"
+      entry_end: "12:00"
+      flat_time: "20:00"
+      buffer_atr: 0.1
+      min_range_atr: 2.0
+      max_range_atr: 12.0
+      stop_at: mid
+      target_range_mult: 1.5
+
+# -----------------------------------------------------------------------------
+# Risk policy - the only part of the system with the authority to open risk
+# -----------------------------------------------------------------------------
+# An entry passes every gate below, in a fixed order, or it is rejected with the
+# name of the gate that stopped it.  Exits and protective orders are never blocked.
+risk:
+  # Kill switch as a configuration flag: off | halt | flatten.  Honoured at start-up
+  # and on reload.  Setting it back to off does not resume trading - that always
+  # takes an explicit `tradesys resume`.  Quote the value: a bare off is a YAML boolean.
+  kill_switch: "off"
+
+  sizing:
+    risk_per_trade_pct: 0.5        # of the strategy's bucket, unless the strategy says otherwise
+    max_risk_per_trade_pct_equity: 1.0   # hard ceiling per trade, of total book equity
+    min_stop_pips: 3.0
+    min_stop_spread_mult: 3.0      # the stop must be at least this many spreads away
+    max_stop_pct: 5.0              # a stop further than this from price is refused as nonsense
+    max_trade_leverage: 3.0        # one trade's notional / equity
+    slippage_allowance_pips: 0.5   # extra distance assumed beyond the stop when sizing
+
+  exposure:
+    max_gross_leverage: 6.0
+    max_net_leverage: 4.0
+    max_symbol_leverage: 2.5
+    max_currency_leverage: 4.0     # net exposure to any one currency
+    max_group_leverage: {usd_majors: 3.0, jpy: 2.0}
+    default_group_leverage: 4.0
+    bucket_leverage: 5.0           # a strategy's notional per symbol <= bucket * weight * this
+    max_open_positions: 6
+    max_positions_per_strategy: 3
+    max_positions_per_symbol: 2
+    max_open_risk_pct: 3.0         # portfolio heat: summed risk-to-stop of all open trades
+    max_margin_utilization: 0.5
+    allow_opposing_positions: false
+    shrink_to_fit: true            # shrink an order to fit a cap rather than reject it...
+    min_fit_ratio: 0.25            # ...unless less than this fraction of it would be left
+
+  breakers:
+    daily_loss_pct: 2.0            # from the day's starting equity -> HALT_ENTRIES_TODAY
+    # daily_loss_amount: 1500      # optional absolute limit in account currency; the tighter one wins
+    flatten_on_daily_loss: false
+    max_drawdown_pct: 10.0         # peak to trough -> EMERGENCY_HALT, cleared only by an operator
+    flatten_on_max_drawdown: true
+    strategy:                      # per-strategy kill switch
+      max_drawdown_pct: 20.0       # of the strategy's own capital bucket
+      max_consecutive_losses: 6
+
+  filters:
+    max_spread_pips: 2.5
+    max_spread_to_stop_ratio: 0.2
+    max_quote_age_ms: 5000         # never price an entry off an old quote
+    max_intent_age_ms: 20000       # nor act on a decision bar that closed long ago
+    max_slippage_pips: 3.0         # average entry slippage above this pauses the strategy
+    slippage_min_trades: 3
+    slippage_lookback_hours: 24
+
+  throttle:
+    max_entries_per_minute: 6
+    max_entries_per_day: 40
+    max_entries_per_symbol_per_day: 10
+
+  # Correlation and stress budgeting: trades that are the same bet share one budget.
+  correlation:
+    enabled: true
+    timeframe: H1
+    window: 120
+    min_obs: 40
+    cluster_threshold: 0.7         # |correlation| at or above this joins two symbols in a cluster
+    max_cluster_risk_pct: 2.0      # same-direction risk inside one cluster
+    max_portfolio_risk_pct: 2.5    # correlation-adjusted portfolio risk
+    stress_threshold: 0.6          # mean |pairwise correlation| that signals a stress regime
+    stress_multiplier: 0.5         # size of new trades while it lasts
+
+  # Edge decay: a strategy that stops working is shrunk, then quarantined, by
+  # numbers - before a drawdown limit has to do it.
+  health:
+    enabled: true
+    window_trades: 30
+    min_trades: 12
+    degrade_expectancy_r: 0.0
+    quarantine_expectancy_r: -0.20
+    degrade_profit_factor: 1.0
+    quarantine_profit_factor: 0.7
+    degrade_slippage_ratio: 2.0    # realised / modelled slippage
+    quarantine_slippage_ratio: 4.0
+    max_signal_to_fill_s: 15
+    degraded_multiplier: 0.5
+    probation_multiplier: 0.25
+    # Hours in quarantine before an automatic probation.  Left out: a quarantined
+    # strategy stays out until `tradesys reinstate`.
+    # auto_probation_after_hours: 72
+    probation_trades: 10
+
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+execution:
+  request_timeout_s: 8
+  retry: {max_attempts: 4, base_delay_ms: 200, max_delay_ms: 5000}   # exponential, full jitter
+  rate_limit: {rate_per_s: 20, burst: 20, max_wait_s: 5}             # token bucket per venue
+  entry_ttl_s: 900                 # lifetime of a resting entry order
+  market_tif: FOK                  # FOK: all or nothing; IOC: take what is there
+  market_order_timeout_s: 30       # a market order still open after this is cancelled as dead
+  pending_submit_timeout_s: 20     # an unacknowledged order is then looked up, never resent blind
+  fills_poll_interval_s: 2
+  stop_attempts: 3                 # tries to get a protective stop confirmed, then flatten
+  flatten_attempts: 5
+  unknown_lookup_attempts: 4
+  unknown_lookup_delay_ms: 500
+
+# One isolated portfolio per mode.  The shadow book can only ever use the simulated
+# venue; the live book does not exist until you configure it.
+books:
+  paper:
+    venue: {type: paper, starting_cash: 100000}
+  shadow:
+    venue: {type: paper, starting_cash: 100000}
+  # REAL VENUE (also needs data.feed.type: oanda).  A practice account first; a live
+  # account additionally needs TRADESYS_ALLOW_LIVE_TRADING=I_ACCEPT_THE_RISK in the
+  # environment and data.feed.environment: live.
+  # live:
+  #   venue:
+  #     type: oanda
+  #     environment: practice
+  #     account_id_env: OANDA_ACCOUNT_ID
+  #     token_env: OANDA_API_TOKEN
+  #   weekend_flatten_min: 30      # close everything this long before the weekly close
+
+# The venue is the source of truth.  Every pass compares orders, positions and cash
+# with it; differences are settled in the direction that reduces exposure.
+reconciliation:
+  interval_s: 30
+  position_tolerance: 0
+  cash_auto_heal_abs: 5.0          # drift up to the larger of these two is adopted silently
+  cash_auto_heal_pct: 0.05
+  cash_halt_pct: 1.0               # drift beyond this halts new entries
+  mismatch_policy: converge        # converge | halt_only
+  unknown_position_policy: flatten # flatten | halt - a position nobody here opened
+  foreign_orders: alert            # ignore | alert | cancel - orders without our prefix
+  clean_passes_to_clear: 3
+  max_consecutive_failures: 3      # passes that could not reach the venue before entries halt
+
+# -----------------------------------------------------------------------------
+# Operations
+# -----------------------------------------------------------------------------
+# `tradesys watchdog` starts the engine as a child process and supervises it from
+# outside.  Run the watchdog, not the engine, under systemd or Docker.
+watchdog:
+  heartbeat_interval_s: 1
+  heartbeat_timeout_s: 30          # a stale heartbeat means the core loop is wedged
+  startup_grace_s: 120             # time allowed for recovery, reconciliation and warm-up
+  check_interval_s: 2
+  max_restarts: 5                  # more failures than this inside the window: give up,
+  restart_window_s: 900            # engage the kill switch and secure the venue
+  restart_backoff_s: 2
+  restart_backoff_max_s: 60
+  term_grace_s: 15
+  min_free_disk_mb: 500            # below this the kill switch is engaged: no disk, no audit trail
+  max_rss_mb: 1024
+  feed_stale_restart_s: 300
+  flatten_on_recovery_failure: true
+
+alerts:
+  # Changing the list of sinks needs a restart; the other settings reload.
+  sinks:
+    - {type: log, min_severity: info}
+    # - type: telegram
+    #   min_severity: warning
+    #   bot_token_env: TELEGRAM_BOT_TOKEN
+    #   chat_id_env: TELEGRAM_CHAT_ID
+    #   commands: true             # /status /halt /resume /kill /flatten from that chat only
+    # - {type: discord, min_severity: warning, webhook_url_env: DISCORD_WEBHOOK_URL}
+    # - {type: webhook, min_severity: error, url_env: ALERT_WEBHOOK_URL, token_env: ALERT_WEBHOOK_TOKEN}
+    # - type: email
+    #   min_severity: critical
+    #   host: smtp.example.com
+    #   port: 587
+    #   starttls: true
+    #   username_env: SMTP_USERNAME
+    #   password_env: SMTP_PASSWORD
+    #   sender: tradesys@example.com
+    #   recipients: [operator@example.com]
+  fills: true
+  rejections: true
+  eod_summary: true                # sent at each rollover
+  dedup_window_s: 60               # identical alerts inside this window collapse into one
+  max_per_minute: 30
+  queue_size: 1000
+
+# HTTP control plane.  Keep it on the loopback interface; every route except
+# /health needs the bearer token (at least 16 characters) from this variable.
+control_api:
+  enabled: true
+  host: 127.0.0.1
+  port: 8787
+  token_env: TRADESYS_API_TOKEN
+
+persistence:
+  sqlite_file: state.sqlite        # inside system.data_dir
+  journal_dir: journal             # hash-chained, append-only audit journal
+  fsync: critical                  # always | critical (orders, fills, halts) | never (tests only)
+  equity_snapshot_s: 60
+  heartbeat_row_s: 30
+  # Optional analytics mirror in PostgreSQL.  Name the variable that holds the DSN and
+  # run `tradesys project --follow` beside the engine.  The engine itself never connects
+  # to that database: trading does not wait for, or fail with, analytics.
+  # postgres_dsn_env: TRADESYS_POSTGRES_DSN
+
+# Defaults of `tradesys backtest` and `tradesys walk-forward`.
+backtest:
+  data_dir: ../data                # <SYMBOL>_<TIMEFRAME>.csv files in the base timeframe
+  starting_cash: 100000
+  pessimistic_path: true           # inside a bar, the stop is assumed to be hit before the target
+  seed: 1
+
+# -----------------------------------------------------------------------------
+# Phased autonomy
+# -----------------------------------------------------------------------------
+# shadow -> paper -> live/guarded -> live/full.  Each step is an edit of the
+# strategy's mode or stage; the gates say what evidence that edit should wait for.
+rollout:
+  guarded:
+    risk_multiplier: 0.1           # a guarded strategy trades at a tenth of its size...
+    # max_qty: 10000               # ...optionally under an absolute cap per order
+    max_daily_loss_pct: 0.25       # and is paused for the day after losing this much of equity
+    alert_every_trade: true
+  gates:
+    shadow_to_paper:
+      {min_trades: 30, min_days: 10, min_expectancy_r: 0.05, min_profit_factor: 1.1,
+       max_drawdown_pct: 10.0, max_slippage_ratio: 1.5, max_reject_rate: 0.05}
+    paper_to_guarded:
+      {min_trades: 40, min_days: 15, min_expectancy_r: 0.05, min_profit_factor: 1.1,
+       max_drawdown_pct: 10.0, max_slippage_ratio: 1.5, max_reject_rate: 0.05}
+    guarded_to_full:
+      {min_trades: 50, min_days: 20, min_expectancy_r: 0.05, min_profit_factor: 1.1,
+       max_drawdown_pct: 10.0, max_slippage_ratio: 1.3, max_reject_rate: 0.05}

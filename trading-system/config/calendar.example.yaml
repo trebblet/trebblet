@@ -1,0 +1,50 @@
+# Economic calendar - format example.
+#
+# THE EVENTS BELOW ARE PLACEHOLDERS that show the format.  They are not a real
+# schedule.  Before trading, replace them with the release times from the calendar
+# you trust (your broker's, a central bank's, a data vendor's) and keep the file
+# current: copy it to config/calendar.yaml (ignored by git) and point
+# news.calendar_file at the copy.
+#
+#   ts          release time, ISO-8601 with a UTC offset
+#   currencies  currencies the event moves; ALL blocks every symbol
+#   impact      matched against news.impacts in the configuration (default: high)
+#   title       free text, shown in the rejection reason and in alerts
+#
+# No entry is opened in a pair containing one of the currencies from
+# news.before_min before to news.after_min after `ts`.  Open positions keep their
+# protective orders and may be closed at any time.
+#
+# valid_until is the moment after which this file no longer describes the future.
+# Past it, news.stale_policy decides: ignore, alert, or halt_entries.
+valid_until: "2027-03-31T21:00:00Z"
+
+events:
+  - ts: "2027-01-08T13:30:00Z"
+    currencies: [USD]
+    impact: high
+    title: "PLACEHOLDER - US employment report"
+  - ts: "2027-01-21T12:45:00Z"
+    currencies: [EUR]
+    impact: high
+    title: "PLACEHOLDER - ECB rate decision"
+  - ts: "2027-01-27T19:00:00Z"
+    currencies: [USD]
+    impact: high
+    title: "PLACEHOLDER - FOMC rate decision"
+  - ts: "2027-02-04T12:00:00Z"
+    currencies: [GBP]
+    impact: high
+    title: "PLACEHOLDER - Bank of England rate decision"
+  - ts: "2027-02-02T03:30:00Z"
+    currencies: [AUD]
+    impact: high
+    title: "PLACEHOLDER - RBA rate decision"
+  - ts: "2027-01-22T03:00:00Z"
+    currencies: [JPY]
+    impact: high
+    title: "PLACEHOLDER - Bank of Japan rate decision"
+  - ts: "2027-01-12T13:30:00Z"
+    currencies: [USD]
+    impact: medium          # ignored unless news.impacts lists medium
+    title: "PLACEHOLDER - US consumer prices"

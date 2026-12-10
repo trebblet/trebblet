@@ -1,0 +1,503 @@
+# Deployment, testing and rollout
+
+How to put the system on a host, prove it there, and hand it authority in steps. Every
+command in this document was run while writing it, except where a line says otherwise;
+[section 12](#12-what-was-and-was-not-verified) lists exactly what was and was not verified.
+
+Three rules run through all of it:
+
+1. **Nothing trades real money until it has been watched doing the same thing on a practice
+   account.** The engine enforces part of this (a real-money account needs an explicit
+   acknowledgement in the environment); the rest is the checklist in section 7.
+2. **Authority is given by a person, in the configuration, one step at a time.** The system
+   measures the evidence (`tradesys promotion-check`); it never promotes itself.
+3. **When in doubt, halt.** `tradesys kill` is always safe, works with the engine down, and
+   never removes a protective stop.
+
+Contents: [1 Prerequisites](#1-prerequisites) ·
+[2 Install](#2-install) ·
+[3 Configure](#3-configure) ·
+[4 Test before anything runs](#4-test-before-anything-runs) ·
+[5 Run](#5-run) ·
+[6 Operate](#6-operate) ·
+[7 Phased rollout](#7-phased-rollout) ·
+[8 Kill switch and emergencies](#8-kill-switch-and-emergencies) ·
+[9 Alerts](#9-alerts-what-each-one-asks-of-you) ·
+[10 Failure drills](#10-failure-drills) ·
+[11 Routine care](#11-routine-care) ·
+[12 Verified and not verified](#12-what-was-and-was-not-verified)
+
+---
+
+## 1. Prerequisites
+
+| Need | Why |
+|---|---|
+| A Linux host that stays up, with outbound HTTPS to the venue | The engine is one process pair (watchdog and engine) per account. |
+| **A disciplined clock** (chrony or systemd-timesyncd, in sync) | Bar boundaries, order expiry, the trading-day rollover and staleness checks all read the host clock. A clock that is minutes off trades on the wrong bars. |
+| Python 3.11 or later, or Docker | The tests ran on Python 3.13; the image uses 3.13. |
+| A dedicated service account and a data directory only it can read | The data directory holds the ledger, the audit journal and the kill-switch file. |
+| Disk: a few GB free, monitored | Below `watchdog.min_free_disk_mb` the kill switch engages: without disk there is no audit trail. |
+| An alert channel that reaches a person (Telegram, Discord, webhook or e-mail) | "Hands-free" means nobody has to watch it, not that nobody is told. |
+| One venue account per engine, used by nothing else | The engine treats positions it did not open as a fault (`unknown_position_policy`). |
+
+One engine owns one data directory (`engine.lock`); a second start on the same directory exits
+with status 75. Two engines on one venue account need different `system.client_id_prefix`
+values, and are best avoided.
+
+## 2. Install
+
+Pick one of the two. Both install the dependency versions pinned in `requirements.lock`, which
+are the versions the test-suite ran against.
+
+### A. Host service (systemd)
+
+```bash
+# service account, directories
+sudo useradd --system --user-group --home-dir /var/lib/tradesys --shell /usr/sbin/nologin tradesys
+sudo install -d -o tradesys -g tradesys -m 0700 /var/lib/tradesys
+sudo install -d -o root -g tradesys -m 0750 /etc/tradesys
+
+# the package, in its own virtual environment (run from trading-system/;
+# Debian and Ubuntu need the python3-venv package for this)
+sudo python3 -m venv /opt/tradesys/venv
+sudo /opt/tradesys/venv/bin/pip install -c requirements.lock ".[postgres]"
+
+# configuration and secrets
+sudo install -o root -g tradesys -m 0640 config/system.example.yaml   /etc/tradesys/system.yaml
+sudo install -o root -g tradesys -m 0640 config/calendar.example.yaml /etc/tradesys/calendar.example.yaml
+sudo install -o root -g tradesys -m 0640 .env.example                 /etc/tradesys/tradesys.env
+sudo install -m 0644 deploy/systemd/tradesys.service /etc/systemd/system/tradesys.service
+```
+
+Then set `system.data_dir: /var/lib/tradesys` in `/etc/tradesys/system.yaml`, fill in
+`/etc/tradesys/tradesys.env`, and continue with section 3. Do not start the unit yet.
+
+Operator commands need the same environment as the service. A shell function keeps them short;
+the rest of this document writes `ts` for it:
+
+```bash
+ts() {
+  sudo -u tradesys sh -c \
+    'set -a; . /etc/tradesys/tradesys.env; set +a; exec /opt/tradesys/venv/bin/tradesys "$@"' sh "$@"
+}
+ts validate-config -c /etc/tradesys/system.yaml
+```
+
+### B. Container (Docker Compose)
+
+```bash
+cp .env.example .env && chmod 600 .env          # then fill it in
+cp config/system.example.yaml config/system.yaml
+# in config/system.yaml:  system.data_dir: /var/lib/tradesys
+docker compose --env-file .env -f deploy/docker-compose.yml build
+```
+
+The image runs as an unprivileged user (uid 10001), keeps all state in the `tradesys-data`
+volume, publishes no port, and reports healthy while the engine's heartbeat is fresh. Operator
+commands run inside the container, where the control API listens on loopback:
+
+```bash
+ts() { docker compose --env-file .env -f deploy/docker-compose.yml exec engine tradesys "$@"; }
+ts status -c /etc/tradesys/system.yaml
+```
+
+Behind a TLS-inspecting proxy, pass its CA bundle to the build as a secret (it is used for the
+downloads and not stored in the image):
+`docker build --secret id=ca_bundle,src=/path/to/ca.crt -f deploy/Dockerfile -t tradesys:local .`
+
+## 3. Configure
+
+`config/system.example.yaml` documents every setting next to its value. What to decide:
+
+- [ ] **Instruments and their cost model** (`instruments[].sim`). Paper fills, shadow fills and
+      every backtest are priced by it. Set spread, slippage, commission and swap at or above
+      what your venue charges. The swap figures shipped are placeholders.
+- [ ] **Risk policy** (`risk`). Read every limit; the defaults are conservative, not yours.
+- [ ] **Strategies**: which ones, on which symbols, with what `capital_weight`. Start every
+      strategy in `mode: shadow` or `mode: paper`.
+- [ ] **News calendar** (`news.calendar_file`). The shipped file contains labelled placeholder
+      events. Replace it with real events, and keep it current: past `valid_until` the engine
+      halts new entries (`NEWS_CALENDAR_STALE`) rather than trade through news it cannot see.
+- [ ] **Alert sinks** (`alerts.sinks`). At least one that reaches a person.
+- [ ] **Secrets**, in the environment file only. The configuration names variables; it never
+      contains a secret. `TRADESYS_API_TOKEN` must be at least 16 characters.
+
+Validate after every edit. It checks the schema, builds a throw-away engine exactly as a real
+start would, and reports the policy version (a hash of the effective configuration, which is
+also written to the journal at every start):
+
+```bash
+ts validate-config -c /etc/tradesys/system.yaml       # exit 0 valid, 78 refused
+```
+
+YAML reads a bare `off` as `false`; write `risk.kill_switch: "off"` with quotes. Repeated keys
+are refused rather than silently merged.
+
+## 4. Test before anything runs
+
+- [ ] **The test-suite passes on the deployment host's Python** (from a source checkout):
+
+  ```bash
+  python3 -m venv .venv && .venv/bin/pip install -c requirements.lock -e ".[dev,postgres]"
+  .venv/bin/python -m pytest          # PostgreSQL tests are skipped unless TRADESYS_TEST_POSTGRES_DSN is set
+  .venv/bin/ruff check src tests && .venv/bin/mypy
+  ```
+
+- [ ] **A backtest runs your configuration through the production engine.** The backtest is not
+      a separate simulator: it drives the same engine, risk gate and order manager with a
+      simulated clock. With real history from the venue (needs the OANDA variables):
+
+  ```bash
+  tradesys fetch-history -c config/system.yaml --out data --bars 20000
+  tradesys backtest -c config/system.yaml --data data --out research/run1 --journal
+  tradesys verify-journal --dir research/run1/journal
+  ```
+
+  Without an account, `tradesys gen-data -c config/system.yaml --out data --days 60` writes
+  synthetic bars. They exercise the machinery; they say nothing about any strategy's edge.
+
+- [ ] **Walk-forward, not in-sample tuning.** `tradesys walk-forward -c config/system.yaml
+      --spec config/walk_forward.example.yaml --data data --out research/wf1` selects parameters
+      on each training window and scores them only on the window that follows. Judge a strategy
+      by the stitched out-of-sample result, and be suspicious of anything that needs a narrow
+      parameter range to look good.
+- [ ] **Read the report's cost lines.** A strategy whose expectancy disappears when
+      `instruments[].sim` slippage is doubled does not have an edge you can collect.
+- [ ] **Understand every halt in the backtest report** before going further. Halts are the
+      system working; you should know why each one happened.
+
+## 5. Run
+
+Run the **watchdog**. It starts the engine as a child process, supervises it from outside, and
+is the thing systemd or Docker should manage.
+
+```bash
+sudo systemctl enable --now tradesys            # host
+docker compose --env-file .env -f deploy/docker-compose.yml up -d     # container
+```
+
+What a healthy start looks like, in order: configuration loaded and validated; data-directory
+lock taken; state store and journal opened and checked; halts and strategy health restored; each
+book connects to its venue, restores its ledger, resolves orders that were in flight
+(`oms.recover`) and reconciles against the venue; kill-switch flag and kill file checked;
+warm-up bars loaded; live subscription. Then `ENGINE_STARTED` is alerted and `ts health` exits 0.
+
+```bash
+ts health -c /etc/tradesys/system.yaml          # exit 0 while the heartbeat is fresh (no token needed)
+ts status -c /etc/tradesys/system.yaml          # safe mode, halts, books, strategy health
+```
+
+### Exit statuses and what restarts
+
+| Status | Meaning | Watchdog | systemd unit / compose |
+|---|---|---|---|
+| 0 | Clean stop (`ts stop`, SIGTERM) | exits 0 | stays stopped |
+| 70 | Engine fault | restarts the engine with back-off; after `max_restarts` inside `restart_window_s` it engages the kill switch, secures the venue itself (cancels resting entries; closes positions if `flatten_on_recovery_failure`) and exits 70 | restarts the watchdog a few times; the engine then starts halted, because the kill file is still there |
+| 75 | Another engine holds the data directory | waits `startup_grace_s`, then exits 75 | restarts |
+| 78 | Configuration or credentials refused | exits 78 without restarting | **not restarted**: fix the configuration |
+
+On a clean stop the engine cancels its resting entry orders at a real venue. Open positions
+stay open and **keep their protective orders at the venue**; they are picked up again at the
+next start.
+
+## 6. Operate
+
+All of these act on the running engine through the control API on loopback, and need
+`TRADESYS_API_TOKEN` in the environment (the `ts` function provides it).
+
+| Command | Effect |
+|---|---|
+| `ts status -c CFG [--json]` | Safe mode, active halts with their keys, books, strategy health. |
+| `ts halt -c CFG [--scope book\|strategy\|symbol --target X] [--level entries\|emergency\|flatten]` | Stop new entries for the system or part of it. Exits keep working. |
+| `ts resume -c CFG [--key KEY]` | Clear the kill switch and operator halts, or one halt by key. Halts raised by a breaker clear by their own rule (next trading day, or the condition recovering). |
+| `ts flatten -c CFG [--book B] [--strategy S]` | Close positions now, without halting. |
+| `ts kill -c CFG [--flatten]` | Kill switch. See section 8. |
+| `ts reload -c CFG` | Hot-reload `risk`, `alerts`, `news`, `rollout` and strategy tuning (`capital_weight`, `risk_per_trade_pct`, `max_positions`, `cooldown`, `allowed_regimes`, `allowed_sessions`, `params`). Anything else in the file changed: the reload is refused as a whole and the running policy is untouched. A change that loosens the policy is applied and reported as `LOOSENED` in a `CONFIG_RELOADED` warning. |
+| `ts reinstate -c CFG --strategy S [--no-probation]` | Lift a health quarantine. Without the flag the strategy returns on probation at reduced size. |
+| `ts stop -c CFG` | Clean stop; the watchdog does not restart it. |
+| `ts promotion-check -c CFG [--strategy S]` | Measure recorded results against the next rollout gate. Reads the state store; needs no running engine. |
+| `ts verify-journal -c CFG` | Verify the audit journal's hash chain from the first record. |
+
+With `commands: true` on the Telegram sink, `/status`, `/halt`, `/resume`, `/kill` and
+`/flatten` are accepted from the configured chat and from nowhere else.
+
+Changing a strategy's `mode` or `stage`, the strategy set, instruments, venues or timeframes
+needs a restart, so that warm-up, subscriptions and reconciliation run against the new shape.
+
+## 7. Phased rollout
+
+Each strategy moves through the stages on its own. A stage is a line in the configuration
+(`mode`, `stage`); moving on is an edit made by a person, followed by a restart. The gates
+(`rollout.gates`) say what evidence that edit should wait for, and `promotion-check` measures
+it from what the engine recorded: trades, days, expectancy in R, profit factor, drawdown,
+realised slippage against the modelled slippage, and the order reject rate.
+
+| Stage | Configuration | Orders go to | Purpose |
+|---|---|---|---|
+| 0 Crawl | (backtest, walk-forward) | nowhere | Is there anything worth measuring, after costs, out of sample? |
+| 1 Shadow | `mode: shadow` | simulated venue, isolated shadow book | Measure on live prices with no way of sending an order: the schema refuses any real venue for the shadow book. |
+| 2 Paper | `mode: paper` | simulated venue, paper book | The full pipeline at full size against the portfolio's shared limits. |
+| 3 Guarded live | `mode: live`, `stage: guarded` | the real venue | Real fills at `rollout.guarded.risk_multiplier` of normal size (a tenth, as shipped), under a per-strategy daily loss limit, with an alert on every trade. |
+| 4 Full | `mode: live`, `stage: full` | the real venue | Normal size. Health scoring and every portfolio limit still apply. |
+
+### Stage 0 → 1: into shadow
+
+- [ ] Section 4 done; walk-forward out-of-sample expectancy is positive after costs.
+- [ ] The strategy is in the configuration with `mode: shadow`; `validate-config` passes.
+- [ ] Alerts reach a person (send yourself a test by running the kill drill of section 10).
+
+### Stage 1 → 2: shadow to paper
+
+- [ ] `ts promotion-check -c CFG --strategy S` passes `shadow_to_paper` (exit 0).
+- [ ] The shadow results resemble the walk-forward results. A strategy that behaves differently
+      on live prices than on history is telling you about the history.
+- [ ] Edit `mode: paper`, validate, restart.
+
+### Stage 2 → 3: paper to guarded live
+
+Do this **on a practice account first**, for the whole system, before any real-money account:
+
+- [ ] `books.live.venue: {type: oanda, environment: practice, ...}`, `data.feed.type: oanda`,
+      credentials in the environment file. `TRADESYS_ALLOW_LIVE_TRADING` stays unset: a practice
+      account does not need it, and without it the engine refuses a real-money account.
+- [ ] **The practice-account checklist below is complete.** The OANDA adapter was written from
+      the published API documentation and tested only against a local fake; this checklist is
+      where it meets the real API for the first time.
+- [ ] `promotion-check` passes `paper_to_guarded`.
+- [ ] Edit `mode: live`, `stage: guarded`, validate, restart.
+
+#### Practice-account checklist (run once per venue account type, and after venue API changes)
+
+- [ ] `fetch-history` returns bars for every instrument, and the engine warms up from them
+      (candle shape: `complete`, `time`, `mid.o/h/l/c`, `volume`).
+- [ ] An entry fills; its **stop appears at the venue as a separate order within seconds**, and
+      `ts status` shows no `unprotected` halt (`ts status --json` lists an empty `unprotected`
+      for the book). Note how long that took (see the limitation in section 12).
+- [ ] The take-profit and the stop are both visible at the venue; when one fills, the other is
+      cancelled and nothing is left resting (no orphaned exits).
+- [ ] **A reduce-only order never opens or flips a position.** Close a position by hand at the
+      venue, then let the system send its exit: the venue must refuse or cancel it, not open the
+      opposite position.
+- [ ] A filled or cancelled order can still be found (the adapter resolves it from the account's
+      transaction log; confirm reconciliation stays clean after fills).
+- [ ] Partial fills (use a size the venue will split, or a limit entry in a thin hour): the
+      stop covers exactly the filled quantity at every step.
+- [ ] Restart the engine with a position open: it reattaches to the same position and stop, and
+      places nothing twice.
+- [ ] Cut the network for two minutes with a position open: entries halt, the stop stays at the
+      venue, and after reconnection reconciliation reports no difference.
+- [ ] Place an order by hand on the account: it is reported (`foreign_orders: alert`) and not
+      touched. Open a position by hand: it is handled as `unknown_position_policy` says.
+- [ ] `ts kill`, `ts kill --flatten` and `tradesys emergency --flatten` (engine stopped) each do
+      what section 8 says.
+- [ ] Leave it running across a weekend: `weekend_flatten_min` closes positions before the
+      weekly close if configured; stops are not amended while the market is closed
+      (`STOP_UPDATE_DEFERRED`); Monday's open produces no duplicate orders.
+- [ ] Realised slippage in `promotion-check` is within `max_slippage_ratio` of the modelled
+      slippage. If it is not, the cost model was optimistic: fix `instruments[].sim` and go back
+      to section 4.
+
+#### Real money
+
+- [ ] Every box above is ticked on the practice account, with the configuration you will run.
+- [ ] `books.live.venue.environment: live`, `data.feed.environment: live`, real-account
+      credentials, and `TRADESYS_ALLOW_LIVE_TRADING=I_ACCEPT_THE_RISK` in the environment file.
+- [ ] Only the strategies that passed `paper_to_guarded` are `mode: live`, all `stage: guarded`.
+- [ ] `risk.breakers.daily_loss_pct` and `risk.breakers.max_drawdown_pct` are amounts you accept
+      losing.
+- [ ] Someone is reachable for the first full trading week.
+
+### Stage 3 → 4: guarded to full
+
+- [ ] `promotion-check` passes `guarded_to_full` **on real fills**.
+- [ ] No unexplained `RECONCILIATION`, `UNEXPECTED_FILL`, `FOREIGN_FILL` or `ORDER_OUTCOME_UNKNOWN`
+      alert in the guarded period.
+- [ ] Edit `stage: full`, validate, restart. Promote one strategy at a time.
+
+Demotion needs no gate: set a strategy back to `paper` or `shadow` whenever you doubt it. The
+system also demotes on its own, within the stage: a strategy whose health score decays is cut
+to reduced size (`DEGRADED`) and then quarantined (`QUARANTINED`, no new entries) until a person
+reinstates it.
+
+## 8. Kill switch and emergencies
+
+| Situation | Do | What happens |
+|---|---|---|
+| Something looks wrong | `ts kill -c CFG` | `EMERGENCY_HALT`: no new entries, resting entry orders cancelled. **Positions stay open with their stops.** |
+| Get out now | `ts kill -c CFG --flatten` | `FLATTEN_AND_HALT`: as above, and every position is closed with reduce-only market orders. |
+| The engine is down or unresponsive | `ts kill` still works | The kill file is written first, so an engine that starts later starts halted. |
+| The engine is down and positions must be secured | `ts emergency -c CFG [--flatten]` | Talks to the venue directly, without the engine: kill file, cancel this system's resting entries, optionally close positions. Safe to run twice. |
+| No shell | Telegram `/kill`, or create an empty file named `KILL` in the data directory | The engine watches for the file. |
+| Planned freeze | `risk.kill_switch: halt` (or `flatten`) and `ts reload` | Engaged at every start and reload while the flag is set. To end it: set the flag back to `"off"`, `ts reload`, then `ts resume`. |
+
+The four ways in (API, command line, file, configuration flag) all end in the same halt, and
+the watchdog uses the same path when it gives up on restarting the engine.
+
+**Resuming** is deliberately a separate, explicit act:
+
+```bash
+ts status -c CFG                        # read why it halted, and what else is halted
+ts resume -c CFG --remove-kill-file     # refused while risk.kill_switch is set in the configuration
+```
+
+Without a key, `resume` clears the kill switch and the halts an operator raised (`manual:...`).
+Every other halt keeps its own rule, and `ts status` lists each one with its key:
+
+- A daily-loss halt clears at the next trading-day rollover.
+- Feed, broker-link, news-calendar and reconciliation halts clear when their condition has
+  recovered.
+- A drawdown breaker, a strategy breaker, and the `recon_manual`, `broker_auth` and `unprotected`
+  halts wait for a person: `ts resume -c CFG --key KEY`, after deciding to continue. Clearing a
+  drawdown or strategy breaker re-arms it from the current equity. An `unprotected` halt cannot
+  be cleared while the position still has no stop, and a `strategy_error` halt needs a restart.
+
+## 9. Alerts: what each one asks of you
+
+| Severity | Meaning | Examples | Response |
+|---|---|---|---|
+| CRITICAL | The system has stopped taking risk, or cannot guarantee protection | `KILL_SWITCH`, `ENGINE_FAULT`, `ENGINE_REFUSED_TO_START`, `BROKER_AUTH_FAILED`, `RECOVERY_FAILED`, `FLATTEN_FAILED`, `FLATTEN_INCOMPLETE`, `EMERGENCY_FAILED`, `DISK_LOW`, `STRATEGY_FAULT` | Look now. Check positions at the venue itself. |
+| ERROR | Degraded; entries are halted where the fault is | `FEED_STALE`, `FEED_DISCONNECTED`, `BROKER_LINK_DOWN`, `RECONCILIATION_UNREACHABLE`, `ENGINE_RESTART`, `ENGINE_UNHEALTHY`, `NEWS_CALENDAR_STALE`, `STRATEGY_HEALTH`, `FOREIGN_FILL`, `CONFIG_RELOAD_REFUSED` | Look today. Most clear themselves; find out why it happened. |
+| WARNING | Handled, worth knowing | `DATA_GAP`, `UNEXPECTED_FILL`, `ORDER_OUTCOME_UNKNOWN`, `STOP_UPDATE_FAILED`, `TAKE_PROFIT_NOT_PLACED`, `UNMANAGED_POSITION`, `CONFIG_RELOADED`, `MANUAL_HALT`, `RESUMED`, `PROBATION`, `WEEKEND_FLATTEN` | Read at the next review. |
+| INFO | Activity | `ENGINE_STARTED`, `FILL`, `TRADE_CLOSED`, `ENTRY_REJECTED`, `EOD_SUMMARY`, `FEED_RECOVERED` | None. |
+
+The end-of-day summary (`EOD_SUMMARY`, at `system.rollover`) carries, for each book, the day's
+result, equity, drawdown, open positions, every strategy's health and the active halts. A day
+without one is itself a signal: alert on the absence in whatever receives your alerts.
+
+Identical alerts inside `alerts.dedup_window_s` collapse into one, and `max_per_minute` bounds a
+storm of everything below CRITICAL; critical alerts are never rate-limited. An unreachable sink
+never blocks trading: alerts queue, and what was collapsed, dropped or could not be delivered is
+counted in `ts status --json` under `runner.alerts`.
+
+## 10. Failure drills
+
+Rehearse these on paper or a practice account before real money, and again after upgrades.
+The first five are also exercised by the automated tests; the drill is for the operator and the
+alert path.
+
+- [ ] **Kill switch.** `ts kill`, see `EMERGENCY_HALT` in `ts status` and the `KILL_SWITCH`
+      alert arrive; `ts resume` is refused; `ts resume --remove-kill-file` clears it.
+- [ ] **Engine crash.** `sudo kill -9` the engine process (the pid in `ts health`), with a
+      position open. Expect `ENGINE_RESTART`, a new pid, the position and its stop unchanged,
+      and no duplicate order.
+- [ ] **Bad configuration.** Break the file, `sudo systemctl restart tradesys`. Expect
+      `ENGINE_REFUSED_TO_START`, exit status 78, and no restart loop. `validate-config` shows
+      the reason.
+- [ ] **Bad reload.** Change `instruments` and `ts reload`. Expect `CONFIG_RELOAD_REFUSED` and
+      an unchanged policy version in `ts status`.
+- [ ] **Feed loss.** Block the venue's hosts for a minute. Expect `FEED_STALE` or
+      `FEED_DISCONNECTED`, entries halted for the affected symbols, stops untouched at the
+      venue, and the halt clearing itself after recovery.
+- [ ] **Operator absence.** Stop reading alerts for a day. The end-of-day summary should tell
+      you everything you missed.
+- [ ] **Host reboot.** Reboot with positions open. The unit starts the watchdog; the engine
+      recovers as in section 5.
+
+## 11. Routine care
+
+**Daily** (two minutes): read the end-of-day summary; `ts status` shows safe mode `NONE` and no
+halt you cannot explain.
+
+**Weekly**: `ts verify-journal -c CFG` (exit 0); `ts promotion-check -c CFG`; update the news
+calendar and `ts reload`; check free disk; compare the venue's own statement with the ledger.
+
+**Backups.** Everything is in `system.data_dir`. The journal is append-only, one file per day:
+finished days never change and can be copied at any time. The state store is SQLite in WAL
+mode; copy it with SQLite's online backup rather than `cp`, as the service account, while the
+engine runs:
+
+```bash
+sudo install -d -o tradesys -g tradesys -m 0700 /var/backups/tradesys
+sudo -u tradesys sqlite3 /var/lib/tradesys/state.sqlite \
+    ".backup '/var/backups/tradesys/state-$(date +%F).sqlite'"
+sudo -u tradesys rsync -a /var/lib/tradesys/journal/ /var/backups/tradesys/journal/
+ts verify-journal --dir /var/backups/tradesys/journal
+```
+
+Then ship `/var/backups/tradesys` off the host.
+
+Keep the journal for ever, or for as long as your record-keeping rules say; `verify-journal`
+checks the chain from the first record, so archive whole days and restore them to verify. A
+lost state store can be accepted, because the venue is the source of truth for positions and
+orders: at start the engine reconciles against it. Do not start an engine on a *stale* copy of
+the state store without reading the reconciliation alerts that follow.
+
+**Logs.** Structured JSON on stderr (journald or the container log driver) and in
+`data_dir/logs/` (`engine.log`, `watchdog.log`, rotated at 50 MB, ten files kept). Lines written
+while an intent is handled carry its `book`, `strategy_id`, `symbol`, `intent_id` and
+`correlation_id`. The log is for diagnosis; the journal is the record.
+
+**Upgrades.**
+
+- [ ] Run the new version's test-suite, and a backtest of your configuration; compare the
+      report with the previous version's on the same data.
+- [ ] Prefer a moment with no open positions. `ts stop`, back up the data directory, install,
+      `ts validate-config`, start. A state store written by a different schema version is
+      refused at start rather than migrated silently.
+- [ ] After a deliberate dependency upgrade, with the suite green, regenerate the pins:
+      `python scripts/lock_requirements.py`.
+
+**PostgreSQL mirror (optional).** Set `persistence.postgres_dsn_env`, give that variable a DSN,
+and run `tradesys project -c CFG --follow` beside the engine (`tradesys-projector.service`, or
+the `mirror` profile of the compose file). It copies the journal and equity snapshots into typed
+tables, exactly once, continuing from its own cursor after any interruption; it refuses to
+continue if the journal it is reading is not the one it has been mirroring. The engine never
+connects to that database, so analytics can be down, slow or rebuilt without touching trading.
+`docs/project-structure.md` has the table list, example queries and the TimescaleDB note.
+
+## 12. What was and was not verified
+
+Verified while building this (all in one Linux container, Python 3.13):
+
+- The automated test-suite, `ruff` and `mypy --strict` (counts in the README).
+- `validate-config`, `gen-data`, `backtest --journal`, `walk-forward`, `verify-journal` and
+  `project` on the example configuration.
+- The container image: built from `deploy/Dockerfile` with the pinned dependencies; the
+  watchdog and engine ran in it as uid 10001 on the synthetic feed, Docker reported the
+  container healthy, `docker stop` ended it with status 0, and the journal it wrote verified.
+- The compose file: engine, PostgreSQL 16 and the projector ran together; journal records and
+  equity snapshots arrived in PostgreSQL; a kill-switch drill (`kill`, refused `resume`,
+  `resume --remove-kill-file`) behaved as section 8 says; `docker compose stop` ended all three
+  with status 0.
+- The host installation steps of section 2A, executed as written (service account,
+  directories, virtual environment, pinned install, `ts` function; the one difference was
+  handing pip this build environment's proxy CA). The watchdog then ran as the service
+  account, and `validate-config`, `health`, `status`, `kill`, `resume`, `halt`, `reload`,
+  `promotion-check`, `verify-journal` and `stop` behaved as described; the watchdog exited 0.
+- The backup commands of section 11, against a running engine: the copy passed SQLite's
+  integrity check and the copied journal verified.
+- The PostgreSQL mirror against PostgreSQL 16.
+
+Not verified, and to be treated accordingly:
+
+- **No real venue.** The OANDA adapter and feed have never talked to OANDA. They are tested
+  against a local fake built from the published documentation. The practice-account checklist
+  in section 7 is not a formality.
+- **No strategy edge.** The shipped strategies are reference implementations. Synthetic data
+  exercises the machinery only.
+- **systemd.** The units pass `systemd-analyze verify` for syntax and are checked against the
+  code by tests, but were not run under systemd: this container has no systemd as init. The
+  hardening options in particular should be watched on first start
+  (`journalctl -u tradesys`).
+- **TimescaleDB.** The hypertable statement in `docs/project-structure.md` was not run.
+- **Telegram, Discord, e-mail and webhook delivery** are tested against local fakes, not the
+  real services.
+
+Limitations to keep in mind while operating:
+
+- **A short window without a stop after an entry fills.** The stop is a separate order, placed
+  when the engine sees the entry fill (immediately for market entries; within
+  `execution.fills_poll_interval_s` for a resting limit or stop entry that fills between polls).
+  The engine does not use the venue's attach-on-fill stop. During that window the position is
+  covered by the reconciliation loop and the `unprotected` halt, not by an order at the venue.
+  Measure the window on the practice account, and prefer market entries if it matters to you.
+- **Deposits and withdrawals** are recognised and move the breakers' reference levels by the
+  same amount, so a transfer is neither a loss nor a gain. Check `ACCOUNT_TRANSFER` alerts
+  against what you actually moved.
+- **Cross-currency conversion** uses the latest quote of a configured instrument, or
+  `system.static_fx_rates`. Keep the static rates current if you rely on them.
+- **Accelerated runs** (`data.feed.speed` above 1) are for soak tests. A run with a fixed
+  `start` needs a fresh `system.data_dir` each time.
+- **One host.** There is no hot standby. The protection against a dead host is that every
+  position has its stop at the venue, and that the engine recovers its state on restart.

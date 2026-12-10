@@ -16,3 +16,6 @@ var/
 .env
 config/system.yaml
 config/calendar.yaml
+
+# generated or downloaded market data and research output
+/data/
