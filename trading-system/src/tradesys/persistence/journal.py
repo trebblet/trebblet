@@ -203,9 +203,19 @@ class MemoryJournal:
         return None
 
 
-def read_journal(directory: Path, after_seq: int = 0) -> Iterator[JournalRecord]:
-    """Yield records in order, skipping those with ``seq <= after_seq``."""
+def read_journal(
+    directory: Path, after_seq: int = 0, *, since_ts: str | None = None
+) -> Iterator[JournalRecord]:
+    """Yield records in order, skipping those with ``seq <= after_seq``.
+
+    ``since_ts`` is the timestamp of a record the caller already holds.  Files are named
+    after the day of their records, so the files of earlier days are not opened at all -
+    which is what keeps following a long journal cheap.
+    """
+    first = _file_name(since_ts[:10].replace("-", "")) if since_ts else ""
     for path in sorted(directory.glob("journal-*.jsonl")):
+        if path.name < first:
+            continue
         with path.open("rb") as handle:
             for line_no, raw in enumerate(handle, start=1):
                 if not raw.endswith(b"\n"):
@@ -221,18 +231,23 @@ def read_journal(directory: Path, after_seq: int = 0) -> Iterator[JournalRecord]
                     yield record
 
 
+def check_link(record: JournalRecord, prev_hash: str, expected_seq: int) -> None:
+    """Raise :class:`JournalCorruption` unless ``record`` is the next link of the chain."""
+    if record.seq != expected_seq:
+        raise JournalCorruption(f"sequence gap: expected {expected_seq}, found {record.seq}")
+    if record.prev != prev_hash:
+        raise JournalCorruption(f"record {record.seq}: previous-hash mismatch")
+    if _digest(record.seq, record.ts, record.type, record.payload, record.prev) != record.hash:
+        raise JournalCorruption(f"record {record.seq}: content does not match its hash")
+
+
 def verify_journal(directory: Path) -> int:
     """Verify the whole chain.  Returns the number of records; raises on any break."""
     prev = GENESIS
     expected_seq = 1
     count = 0
     for record in read_journal(directory):
-        if record.seq != expected_seq:
-            raise JournalCorruption(f"sequence gap: expected {expected_seq}, found {record.seq}")
-        if record.prev != prev:
-            raise JournalCorruption(f"record {record.seq}: previous-hash mismatch")
-        if _digest(record.seq, record.ts, record.type, record.payload, record.prev) != record.hash:
-            raise JournalCorruption(f"record {record.seq}: content does not match its hash")
+        check_link(record, prev, expected_seq)
         prev = record.hash
         expected_seq += 1
         count += 1

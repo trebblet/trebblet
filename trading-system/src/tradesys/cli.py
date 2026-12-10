@@ -1,20 +1,23 @@
-"""Command-line interface.
+"""Operate the tradesys trading system: run it, research with it, control it, audit it.
 
 ``tradesys <command> --config FILE``.  Commands fall into four groups:
 
 * run:       ``run``, ``watchdog``
 * research:  ``backtest``, ``walk-forward``, ``gen-data``, ``fetch-history``
-* operate:   ``status``, ``kill``, ``halt``, ``resume``, ``flatten``, ``reload``,
-             ``reinstate``, ``stop``, ``emergency``
-* audit:     ``validate-config``, ``verify-journal``, ``promotion-check``
+* operate:   ``status``, ``health``, ``kill``, ``halt``, ``resume``, ``flatten``,
+             ``reload``, ``reinstate``, ``stop``, ``emergency``
+* audit:     ``validate-config``, ``verify-journal``, ``promotion-check``, ``project``
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import dataclasses
 import os
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -33,6 +36,9 @@ from tradesys.core.types import Bar, RolloutStage
 from tradesys.engine.runner import EXIT_CONFIG, EXIT_OK
 
 EXIT_ERROR = 1
+
+#: A following projector reports equity snapshots that arrived on their own this often.
+_PROJECT_REPORT_EVERY_S = 600.0
 
 
 def _out(text: str = "") -> None:
@@ -435,6 +441,34 @@ def cmd_status(args: argparse.Namespace) -> int:
     return EXIT_ERROR
 
 
+def cmd_health(args: argparse.Namespace) -> int:
+    """Liveness for probes: succeeds only while the engine's core loop is turning.
+
+    It reads the heartbeat file and nothing else, so it needs no token and still answers
+    when the control API is disabled or unreachable.
+    """
+    from tradesys.ops.process import HEARTBEAT_FILE, read_heartbeat
+
+    config = load_config(args.config)
+    heartbeat = read_heartbeat(config.system.data_dir / HEARTBEAT_FILE)
+    if heartbeat is None:
+        _err("no heartbeat: the engine is not running from this data directory, or is still starting")
+        return EXIT_ERROR
+    try:
+        age = (SystemClock().now() - parse_ts(str(heartbeat["wall_ts"]))).total_seconds()
+    except (KeyError, ValueError):
+        _err("unreadable heartbeat")
+        return EXIT_ERROR
+    engine = heartbeat.get("engine")
+    mode = engine.get("halt_level") if isinstance(engine, dict) else None
+    line = f"heartbeat {age:.0f}s old (pid {heartbeat.get('pid')}), safe mode {mode}"
+    if age > config.watchdog.heartbeat_timeout_s:
+        _err(f"{line}: STALE, the limit is {config.watchdog.heartbeat_timeout_s:g}s")
+        return EXIT_ERROR
+    _out(line)
+    return EXIT_OK
+
+
 def cmd_kill(args: argparse.Namespace) -> int:
     from tradesys.ops.process import KILL_FILE, write_kill_file
 
@@ -469,8 +503,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
         path.unlink()
         _out(f"removed {path}")
         # Give the engine's file watcher a moment to notice before asking it to resume.
-        import time
-
         time.sleep(1.0)
     return _report(*_call(config, "POST", "resume", {"key": args.key or ""}))
 
@@ -526,6 +558,81 @@ def cmd_verify_journal(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     _out(f"{directory}: {count} records, hash chain intact")
     return EXIT_OK
+
+
+def cmd_project(args: argparse.Namespace) -> int:
+    import signal
+    import threading
+
+    from tradesys.persistence.projection import Projector, connect
+
+    config = load_config(args.config)
+    name = config.persistence.postgres_dsn_env
+    if name is None:
+        _err("persistence.postgres_dsn_env is not set: it names the variable that holds the PostgreSQL DSN")
+        return EXIT_CONFIG
+    dsn = os.environ.get(name, "").strip()
+    if not dsn:
+        _err(f"environment variable {name} (PostgreSQL DSN) is not set")
+        return EXIT_CONFIG
+    try:
+        import psycopg
+    except ImportError:
+        _err("the PostgreSQL projection needs the psycopg driver: pip install 'tradesys[postgres]'")
+        return EXIT_CONFIG
+
+    # Another journal (a backtest's, an archive) has no state store beside it to read equity from.
+    journal_dir = args.journal or config.system.data_dir / config.persistence.journal_dir
+    store_path = None if args.journal else config.system.data_dir / config.persistence.sqlite_file
+    system = args.system or config.system.name
+    if not journal_dir.is_dir():
+        _err(f"no journal at {journal_dir}")
+        return EXIT_ERROR
+
+    stop = threading.Event()
+    if args.follow:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, lambda *_: stop.set())
+    conn: Any = None
+    projector: Projector | None = None
+    delay = args.interval
+    quiet_equity_rows = 0
+    reported_at = time.monotonic()
+    try:
+        while True:
+            try:
+                if conn is None or projector is None:
+                    conn = connect(dsn)
+                    projector = Projector(conn, journal_dir, system=system, store_path=store_path)
+                    projector.ensure_schema()
+                result = projector.run_once()
+                delay = args.interval
+                # Equity snapshots arrive all day long.  A follower reports them together with
+                # the next journal records, or in a batch, so its log shows what happened.
+                quiet_equity_rows += result.equity_rows
+                due = quiet_equity_rows and time.monotonic() - reported_at >= _PROJECT_REPORT_EVERY_S
+                if not args.follow or result.records or result.skipped or due:
+                    _out(f"{system}: {dataclasses.replace(result, equity_rows=quiet_equity_rows).text()}")
+                    quiet_equity_rows = 0
+                    reported_at = time.monotonic()
+            except psycopg.Error as exc:
+                # The database being away is an ordinary condition: the journal keeps everything,
+                # and the cursor says where to continue.
+                if not args.follow:
+                    _err(f"PostgreSQL: {type(exc).__name__}: {exc}".strip())
+                    return EXIT_ERROR
+                delay = min(max(delay, 1.0) * 2.0, 60.0)
+                _err(f"PostgreSQL unavailable ({type(exc).__name__}); retrying in {delay:.0f}s")
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+                conn = projector = None
+            if not args.follow or stop.wait(delay):
+                return EXIT_OK
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def cmd_promotion_check(args: argparse.Namespace) -> int:
@@ -622,6 +729,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--bars", type=int, default=20_000)
 
+    add("health", cmd_health, "exit 0 while the engine's heartbeat is fresh (for probes; needs no token)")
+
     p = add("status", cmd_status, "show the running engine's state")
     p.add_argument("--json", action="store_true", help="full status as JSON")
 
@@ -666,6 +775,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("promotion-check", cmd_promotion_check, "measure recorded results against the rollout gates")
     p.add_argument("--strategy", help="only this strategy")
+
+    p = add("project", cmd_project, "mirror the audit journal into PostgreSQL for analysis")
+    p.add_argument(
+        "--follow", action="store_true", help="keep running and project new records as they appear"
+    )
+    p.add_argument("--interval", type=float, default=5.0, help="seconds between passes with --follow")
+    p.add_argument("--journal", type=Path, help="project this journal directory instead (e.g. a backtest's)")
+    p.add_argument("--system", help="name to store the records under (default: system.name)")
     return parser
 
 

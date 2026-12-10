@@ -38,7 +38,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-q --strict-markers"
 markers = [
-    "postgres: needs a local PostgreSQL server binary (skipped when unavailable)",
+    "postgres: needs a PostgreSQL database named by TRADESYS_TEST_POSTGRES_DSN (skipped without it)",
     "slow: longer end-to-end runs",
 ]
 
