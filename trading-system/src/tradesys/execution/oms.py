@@ -98,6 +98,8 @@ _FLATTEN_RETRY_MAX_S = 300.0
 #: Same for a stop amendment that was refused while the previous stop still covers the position.
 _STOP_RETRY_S = 5.0
 _STOP_RETRY_MAX_S = 300.0
+#: Venue refusals that mean "not now" rather than "not like this": the market is closed.
+_MARKET_CLOSED_CODES = frozenset({"MARKET_HALTED"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +152,8 @@ class OrderManager:
         self._unprotected: dict[PositionKey, datetime] = {}
         self._flatten_backoff: dict[PositionKey, float] = {}
         self._stop_retry: dict[PositionKey, _StopRetry] = {}
+        #: Why the venue refused the last protective order of a position, if it did.
+        self._protective_refusal: dict[PositionKey, str] = {}
         self._tp_failed: dict[PositionKey, Decimal] = {}
         self._cancel_reason: dict[str, str] = {}
         self._cursor: str | None = None
@@ -553,6 +557,9 @@ class OrderManager:
             if effect.closed_trade is not None:
                 self._store.record_trade(effect.closed_trade)
             self.persist_ledger(fill.ts)
+        # The fill is what moved the order.  Recording the state it left the order in lets the
+        # journal alone tell every order's life from its first state to its last.
+        self._journal.append("ORDER", {"from": previous, "reason": "fill", "order": order})
         if order.is_terminal:
             self._orders.pop(order.order_id, None)
         elif order.order_id not in self._orders:
@@ -844,10 +851,15 @@ class OrderManager:
                 },
             )
         if retry is None or retry.target != (wanted, qty):
+            # A market that is closed refuses every order.  The position keeps the stop it has
+            # and the strategy asks again on its next bar: worth a record, not an alarm.
+            refusal = self._protective_refusal.get(key, "")
+            closed = refusal.split(":", 1)[0] in _MARKET_CLOSED_CODES
+            why = " while the market is closed" if closed else (f" ({refusal})" if refusal else "")
             self._incident(
-                Severity.WARNING,
-                "STOP_UPDATE_FAILED",
-                f"stop for {pos.strategy_id} {pos.symbol} could not be moved to {wanted} for {qty}; "
+                Severity.INFO if closed else Severity.WARNING,
+                "STOP_UPDATE_DEFERRED" if closed else "STOP_UPDATE_FAILED",
+                f"stop for {pos.strategy_id} {pos.symbol} could not be moved to {wanted} for {qty}{why}; "
                 f"the previous stop at {level} for {fallback.remaining_qty} remains in force",
                 strategy_id=pos.strategy_id,
                 symbol=pos.symbol,
@@ -889,6 +901,7 @@ class OrderManager:
         self, key: PositionKey, role: OrderRole, price: Decimal, qty: Decimal, closing: Side
     ) -> Order | None:
         attempts = self._cfg.stop_attempts if role is OrderRole.STOP_LOSS else 1
+        self._protective_refusal.pop(key, None)
         for attempt in range(attempts):
             pos = self._ledger.position(*key)
             if pos is None or abs(pos.qty) != qty:
@@ -907,6 +920,7 @@ class OrderManager:
                 order.cancel_requested = True
                 self._store.save_order(order)
             elif order.status is OrderStatus.REJECTED:
+                self._protective_refusal[key] = order.reason
                 return None  # the venue's answer is final; asking again changes nothing
         return None
 

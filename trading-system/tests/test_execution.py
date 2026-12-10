@@ -642,6 +642,27 @@ async def test_stop_placement_is_retried_after_a_transient_failure() -> None:
     assert "EMERGENCY_FLATTEN" not in rig.listener.codes() and rig.halts.active() == []
 
 
+async def test_the_journal_alone_tells_an_orders_whole_life() -> None:
+    rig = Rig()
+    await rig.enter("10000")
+    life = [
+        (data["from"], data["order"]["status"], data["reason"])
+        for kind, data in rig.journal.records
+        if kind == "ORDER" and data["order"]["role"] == "ENTRY"
+    ]
+    # A fill moves the order too, and that state is on record like every other one.
+    assert life == [
+        (None, "CREATED", "created"),
+        ("CREATED", "PENDING_SUBMIT", "submitting"),
+        ("PENDING_SUBMIT", "SUBMITTED", "acknowledged"),
+        ("SUBMITTED", "FILLED", "fill"),
+    ]
+    kinds = [kind for kind, _ in rig.journal.records]
+    assert kinds.index("FILL") < len(kinds) - 1 - kinds[::-1].index("ORDER")  # the fact, then its effect
+    filled = next(d for k, d in rig.journal.records if k == "ORDER" and d["order"]["status"] == "FILLED")
+    assert filled["order"]["filled_qty"] == "10000" and filled["order"]["avg_fill_price"] is not None
+
+
 async def test_refused_stop_amendment_keeps_the_previous_stop() -> None:
     rig = Rig()
     await rig.enter("10000")
@@ -659,7 +680,9 @@ async def test_refused_stop_amendment_keeps_the_previous_stop() -> None:
     kept = assert_protected(rig)
     assert kept.order_id == old.order_id and kept.stop_price == D("1.09500")
     assert rig.position_qty() == D("10000") and rig.halts.active() == []
-    assert rig.listener.codes().count("STOP_UPDATE_FAILED") == 1
+    # A closed market refuses everything: that is recorded, but it is not an alarm.
+    assert rig.listener.codes().count("STOP_UPDATE_DEFERRED") == 1
+    assert "STOP_UPDATE_FAILED" not in rig.listener.codes()
     assert "EMERGENCY_FLATTEN" not in rig.listener.codes()
     assert rig.store.load_positions(BOOK)[0].stop_loss == D("1.09500")  # the plan says what the venue holds
     reverted = [
@@ -677,6 +700,40 @@ async def test_refused_stop_amendment_keeps_the_previous_stop() -> None:
     again = rig.intent(side=Side.SELL, kind=IntentType.MODIFY_PROTECTION, stop=1.0985)
     await rig.oms.modify_protection(again, rig.decision(again, "10000", stop="1.09850"))
     assert assert_protected(rig).stop_price == D("1.09850")
+
+
+async def test_stop_amendment_refused_for_another_reason_is_a_warning_that_says_why() -> None:
+    rig = Rig()
+    await rig.enter("10000")
+    old = assert_protected(rig)
+    rig.broker.faults.fail(
+        "submit_order",
+        lambda: BrokerRejectError("price is too close to the market", code="PRICE_DISTANCE"),
+        times=99,
+        when=lambda r: r.order_type is OrderType.STOP,
+    )
+    trail = rig.intent(side=Side.SELL, kind=IntentType.MODIFY_PROTECTION, stop=1.0980)
+    await rig.oms.modify_protection(trail, rig.decision(trail, "10000", stop="1.09800"))
+
+    assert assert_protected(rig).order_id == old.order_id
+    warnings = [(code, text) for sev, code, text in rig.listener.incidents if sev is Severity.WARNING]
+    assert [code for code, _ in warnings] == ["STOP_UPDATE_FAILED"]
+    assert "PRICE_DISTANCE" in warnings[0][1] and "remains in force" in warnings[0][1]
+    assert "STOP_UPDATE_DEFERRED" not in rig.listener.codes()
+
+    # The reason belongs to that refusal only: a later one for a closed market is told apart.
+    rig.broker.faults.clear()
+    rig.broker.faults.fail(
+        "submit_order",
+        lambda: BrokerRejectError("market is closed", code="MARKET_HALTED"),
+        times=99,
+        when=lambda r: r.order_type is OrderType.STOP,
+    )
+    again = rig.intent(side=Side.SELL, kind=IntentType.MODIFY_PROTECTION, stop=1.0985)
+    await rig.oms.modify_protection(again, rig.decision(again, "10000", stop="1.09850"))
+    assert rig.listener.codes().count("STOP_UPDATE_DEFERRED") == 1
+    assert rig.listener.codes().count("STOP_UPDATE_FAILED") == 1
+    assert assert_protected(rig).order_id == old.order_id
 
 
 async def test_failed_policy_close_reports_that_the_stop_still_protects() -> None:
