@@ -495,16 +495,26 @@ connects to that database, so analytics can be down, slow or rebuilt without tou
 
 Verified while building this (all in one Linux container, Python 3.13):
 
-- The automated test-suite, `ruff` and `mypy --strict` (counts in the README).
-- `validate-config`, `gen-data`, `backtest --journal`, `walk-forward`, `verify-journal` and
-  `project` on the example configuration.
+On the final code:
+
+- The automated test-suite, `ruff` and `mypy --strict` (counts in the README). The suite
+  includes the operator cycle of section 8 against a real watchdog and engine process.
+- The README quick start, verbatim, from a fresh copy and a fresh virtual environment:
+  `validate-config`, `gen-data`, `backtest --journal`, `verify-journal`, `walk-forward`, then
+  the watchdog with `status`, `kill`, a refused `resume`, `resume --remove-kill-file` and
+  `stop`.
 - The container image: built from `deploy/Dockerfile` with the pinned dependencies; the
-  watchdog and engine ran in it as uid 10001 on the synthetic feed, Docker reported the
-  container healthy, `docker stop` ended it with status 0, and the journal it wrote verified.
+  watchdog and engine ran in it as uid 10001 on the synthetic feed, `tradesys health`
+  succeeded, a kill-switch drill behaved as section 8 says, `docker stop` ended it with status
+  0, and the journal it wrote verified.
+- The PostgreSQL mirror against PostgreSQL 16 (in the test-suite).
+
+On an earlier build, before the last round of fixes to the operations code (the packaging,
+the units and the commands used have not changed since):
+
 - The compose file: engine, PostgreSQL 16 and the projector ran together; journal records and
-  equity snapshots arrived in PostgreSQL; a kill-switch drill (`kill`, refused `resume`,
-  `resume --remove-kill-file`) behaved as section 8 says; `docker compose stop` ended all three
-  with status 0.
+  equity snapshots arrived in PostgreSQL; a kill-switch drill behaved as section 8 says;
+  `docker compose stop` ended all three with status 0.
 - The host installation steps of section 2A, executed as written (service account,
   directories, virtual environment, pinned install, `ts` function; the one difference was
   handing pip this build environment's proxy CA). The watchdog then ran as the service
@@ -512,7 +522,6 @@ Verified while building this (all in one Linux container, Python 3.13):
   `promotion-check`, `verify-journal` and `stop` behaved as described; the watchdog exited 0.
 - The backup commands of section 11, against a running engine: the copy passed SQLite's
   integrity check and the copied journal verified.
-- The PostgreSQL mirror against PostgreSQL 16.
 
 Not verified, and to be treated accordingly:
 
