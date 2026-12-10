@@ -704,6 +704,19 @@ class BooksConfig(_Model):
             StrategyMode.SHADOW: self.shadow,
         }[mode]
 
+    def configured(self) -> list[tuple[StrategyMode, BookConfig]]:
+        """Every configured book, live first - whether a strategy trades it right now or not."""
+        pairs = (
+            (StrategyMode.LIVE, self.live),
+            (StrategyMode.PAPER, self.paper),
+            (StrategyMode.SHADOW, self.shadow),
+        )
+        return [(mode, book) for mode, book in pairs if book is not None]
+
+    def on_real_venues(self) -> list[tuple[StrategyMode, BookConfig]]:
+        """The books whose orders reach a real venue account."""
+        return [(mode, book) for mode, book in self.configured() if book.venue.type != "paper"]
+
 
 class ReconciliationConfig(_Model):
     interval_s: float = Field(default=30.0, gt=0.0)

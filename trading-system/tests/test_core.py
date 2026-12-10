@@ -39,6 +39,13 @@ def test_parse_ts_accepts_nanoseconds_epoch_and_offsets() -> None:
     assert iso(T0) == "2026-03-10T09:00:00.000000Z"
 
 
+@pytest.mark.parametrize("value", ["inf", "-inf", "nan", "1e400", float("inf"), float("nan"), 1e18, -1e18])
+def test_parse_ts_rejects_numbers_that_are_no_instant(value: str | float) -> None:
+    """One kind of error for every unusable timestamp: callers catch ValueError and nothing else."""
+    with pytest.raises(ValueError, match="out of range"):
+        parse_ts(value)
+
+
 def test_parse_ts_rejects_naive_and_empty() -> None:
     with pytest.raises(ValueError):
         parse_ts("2026-03-10T09:00:00")

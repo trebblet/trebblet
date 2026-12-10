@@ -57,9 +57,12 @@ from tradesys.core.errors import (
     UnknownOrderOutcome,
 )
 from tradesys.core.ids import is_own_order_id, order_id, role_of_order_id
+from tradesys.core.instruments import FxRates
 from tradesys.core.timeutil import parse_ts
 from tradesys.core.types import ClosedTrade, OrderRole, OrderType, Severity, Side
+from tradesys.data.sessions import NewsCalendar, TradingCalendar
 from tradesys.engine.runner import EXIT_CONFIG, EXIT_FAULT, EXIT_LOCKED, EXIT_OK
+from tradesys.engine.venues import VenueContext, default_adapter_factory
 from tradesys.ops import alerts as alerts_module
 from tradesys.ops import watchdog as watchdog_module
 from tradesys.ops.alerts import (
@@ -112,9 +115,11 @@ class EmergencyStub:
         self.calls: list[dict[str, Any]] = []
 
     async def __call__(
-        self, config: AppConfig, *, flatten: bool, reason: str, env: Any
+        self, config: AppConfig, *, flatten: bool, reason: str, env: Any, kill_file: bool = True
     ) -> list[EmergencyReport]:
-        self.calls.append({"config": config, "flatten": flatten, "reason": reason, "env": env})
+        self.calls.append(
+            {"config": config, "flatten": flatten, "reason": reason, "env": env, "kill_file": kill_file}
+        )
         if isinstance(self.outcome, BaseException):
             raise self.outcome
         return list(self.outcome or [])
@@ -130,6 +135,7 @@ class Supervision:
         *,
         emergency: Any = "stub",
         dispatcher: Any = "real",
+        config: Callable[[dict[str, Any]], None] | None = None,
         **settings: Any,
     ) -> None:
         self.clock = SimClock(T0)
@@ -143,7 +149,7 @@ class Supervision:
             raw["watchdog"] = {"check_interval_s": 0.002, "term_grace_s": 0.02, **settings}
             raw["alerts"] = {"dedup_window_s": 0.0, "max_per_minute": 10_000}
 
-        self.config = build_config(mutate)
+        self.config = build_config(config, mutate)
         self.sink = CollectingSink()
         if dispatcher == "real":
             dispatcher = AlertDispatcher(self.config.alerts, [self.sink], self.clock)
@@ -473,6 +479,7 @@ async def test_giving_up_runs_the_emergency_procedure_as_configured(supervise, f
     assert await s.run() == EXIT_FAULT
     (call,) = s.emergency.calls
     assert call["flatten"] is flatten
+    assert call["kill_file"] is True
     assert call["config"] is s.config
     assert call["env"] == s.env
     assert "watchdog" in call["reason"]
@@ -552,6 +559,26 @@ async def test_an_engine_that_rejects_its_configuration_is_not_restarted(supervi
     assert s.backoffs == []
     assert s.alert("ENGINE_REFUSED_TO_START").severity == Severity.CRITICAL
     assert s.emergency.calls == []
+
+
+async def test_an_engine_that_refuses_to_start_on_a_real_venue_has_its_resting_entries_cancelled(supervise):
+    """Nobody is coming back to manage them.  The kill switch is left alone: the corrected
+    configuration starts normally."""
+    s = supervise(max_restarts=5, config=real_venue)
+    s.launches(exits(EXIT_CONFIG))
+    assert await s.run() == EXIT_CONFIG
+    (call,) = s.emergency.calls
+    assert (call["flatten"], call["kill_file"]) == (False, False)
+    assert s.codes() == ["ENGINE_REFUSED_TO_START", "ENTRIES_CANCELLED"]
+    assert s.alert("ENTRIES_CANCELLED").severity == Severity.WARNING
+
+
+async def test_entries_that_cannot_be_cancelled_after_a_refused_start_ask_for_manual_action(supervise):
+    stuck = EmergencyReport("live", "oanda", errors=["cannot reach the venue: token revoked"])
+    s = supervise(config=real_venue, emergency=EmergencyStub([stuck]))
+    s.launches(exits(EXIT_CONFIG))
+    assert await s.run() == EXIT_CONFIG  # still a configuration problem: do not restart, do not retry
+    assert "MANUAL ACTION REQUIRED" in s.alert("EMERGENCY_INCOMPLETE").message
 
 
 async def test_a_data_directory_held_by_another_engine_is_waited_for(supervise):
@@ -764,6 +791,61 @@ async def test_a_stop_request_during_the_restart_delay_does_not_start_another_en
     s.during_backoff = lambda _seconds: s.watchdog.stop()
     assert await s.run() == EXIT_OK
     assert s.watchdog.spawned == 1
+
+
+# -- stopping while no engine is there to shut down cleanly, on a real venue -------
+
+
+async def test_a_stop_while_the_engine_is_down_cancels_the_entries_left_at_a_real_venue(supervise):
+    """The engine's own shutdown would have cancelled them.  It did not run, so the watchdog does."""
+    s = supervise(restart_backoff_s=30.0, config=real_venue)
+    s.launches(exits(EXIT_FAULT))
+    s.during_backoff = lambda _seconds: s.watchdog.stop()
+    assert await s.run() == EXIT_OK
+    assert s.watchdog.spawned == 1
+    (call,) = s.emergency.calls
+    assert (call["flatten"], call["kill_file"]) == (False, False)  # positions keep their stops
+    assert s.codes() == ["ENGINE_RESTART", "STOPPED_WITHOUT_ENGINE", "ENTRIES_CANCELLED"]
+
+
+async def test_a_stop_that_leaves_a_real_venue_unsecured_is_a_fault(supervise):
+    stuck = EmergencyReport("live", "oanda", errors=["cancel ts-E-1: order is locked"])
+    s = supervise(restart_backoff_s=30.0, config=real_venue, emergency=EmergencyStub([stuck]))
+    s.launches(exits(EXIT_FAULT))
+    s.during_backoff = lambda _seconds: s.watchdog.stop()
+    assert await s.run() == EXIT_FAULT
+    assert "MANUAL ACTION REQUIRED" in s.alert("EMERGENCY_INCOMPLETE").message
+
+
+async def test_an_engine_killed_at_a_stop_request_leaves_its_entries_to_the_watchdog(supervise):
+    """SIGKILL after an ignored SIGTERM is not a clean shutdown: the entries are still resting."""
+    s = supervise(config=real_venue)
+    s.launches(s.engine(on_term=None, at={2: s.watchdog.stop}))
+    assert await s.run() == EXIT_OK
+    assert s.engines[0].signals == ["TERM", "KILL"]
+    (call,) = s.emergency.calls
+    assert (call["flatten"], call["kill_file"]) == (False, False)
+    assert "STOPPED_WITHOUT_ENGINE" in s.codes()
+
+
+async def test_a_clean_stop_on_a_real_venue_needs_nothing_from_the_watchdog(supervise):
+    s = supervise(config=real_venue)
+    s.launches(s.engine(on_term=EXIT_OK, at={3: s.watchdog.stop}))
+    assert await s.run() == EXIT_OK
+    assert s.emergency.calls == []
+    assert s.codes() == []
+
+
+async def test_the_real_procedure_run_for_a_stop_leaves_no_kill_file(supervise):
+    """The next start must be an ordinary one: recover, reconcile, trade."""
+    s = supervise(restart_backoff_s=30.0, config=real_venue, emergency=None)
+    s.launches(exits(EXIT_FAULT))
+    s.during_backoff = lambda _seconds: s.watchdog.stop()
+    # No credentials in this environment: the venue cannot be reached, which is reported ...
+    assert await s.run() == EXIT_FAULT
+    assert "OANDA" in s.alert("EMERGENCY_INCOMPLETE").message
+    # ... and the kill switch is still not engaged behind the operator's back.
+    assert read_kill_file(s.data_dir / KILL_FILE) is None
 
 
 # -- things that must not take the watchdog down ------------------------------
@@ -1119,6 +1201,18 @@ def live_config(tmp_path: Path, *more: Callable[[dict[str, Any]], None]) -> AppC
     return build_config(real_venue, mutate, *more)
 
 
+def venue_context(config: AppConfig, clock: SimClock, env: dict[str, str]) -> VenueContext:
+    instruments = config.instrument_map()
+    return VenueContext(
+        config,
+        instruments,
+        FxRates(config.system.account_currency, instruments, config.system.static_fx_rates),
+        clock,
+        TradingCalendar(config.sessions, config.system.rollover, NewsCalendar.empty()),
+        env,
+    )
+
+
 def two_real_books(raw: dict[str, Any]) -> None:
     """The paper book trades a second (practice) account next to the live one."""
     raw["books"]["paper"] = {
@@ -1189,6 +1283,93 @@ async def test_the_configured_client_id_prefix_decides_which_orders_are_ours(tmp
         sleep=VirtualSleep(clock),
     )
     assert venue.resting() == [theirs]
+
+
+async def test_securing_without_the_kill_switch_leaves_no_kill_file(tmp_path, account, clock):
+    """kill_file=False: tidy up at the venue without making the next start a halted one."""
+    config = live_config(tmp_path)
+    reports = await run_emergency(
+        config,
+        flatten=False,
+        reason="tidy up",
+        env={},
+        adapter_factory=Venues(config.system.data_dir, live=account.venue),
+        clock=clock,
+        sleep=VirtualSleep(clock),
+        kill_file=False,
+    )
+    assert [r.ok for r in reports] == [True]
+    assert set(account.venue.cancelled) == {account.entry_eur, account.entry_gbp}
+    assert read_kill_file(config.system.data_dir / KILL_FILE) is None
+
+
+def nothing_trades_live(raw: dict[str, Any]) -> None:
+    """The live book stays configured, but every strategy has been moved to the paper book."""
+    for strategy in raw["strategies"]:
+        strategy["mode"] = "paper"
+
+
+async def test_a_real_book_no_strategy_trades_at_the_moment_is_still_secured(tmp_path, account, clock):
+    """What such a book left at the venue is still ours: switching strategies off closes nothing."""
+    config = live_config(tmp_path, nothing_trades_live)
+    assert [mode.value for mode in config.active_modes()] == ["paper"]
+    venues = Venues(config.system.data_dir, live=account.venue)
+    (report,) = await run_emergency(
+        config,
+        flatten=True,
+        reason="test",
+        env={},
+        adapter_factory=venues,
+        clock=clock,
+        sleep=VirtualSleep(clock),
+    )
+    assert report.book == "live" and report.ok
+    assert await account.venue.positions() == []
+
+
+async def test_an_unused_real_book_that_cannot_be_opened_from_here_is_skipped(tmp_path, clock):
+    """No strategy trades it and its credentials are not on this machine: not an emergency failure."""
+    config = live_config(tmp_path, nothing_trades_live)
+    venues = Venues(
+        config.system.data_dir, live=ConfigError("environment variable OANDA_API_TOKEN is not set")
+    )
+    reports = await run_emergency(
+        config, flatten=True, reason="test", env={}, adapter_factory=venues, clock=clock
+    )
+    assert venues.asked == ["live"]
+    assert reports == []
+
+
+async def test_securing_a_real_money_account_does_not_wait_for_the_trading_acknowledgement(
+    tmp_path, account, clock
+):
+    """The acknowledgement guards against taking risk by accident; this procedure only removes risk."""
+
+    def real_money(raw: dict[str, Any]) -> None:
+        raw["books"]["live"]["venue"]["environment"] = "live"
+        raw["data"]["feed"]["environment"] = "live"
+
+    config = live_config(tmp_path, real_money)
+    built: list[str] = []
+
+    def factory(book: str, book_cfg: Any, ctx: Any) -> FakeVenue:
+        built.append(default_adapter_factory(book, book_cfg, ctx).name)  # refuses without it
+        return account.venue
+
+    env = {"OANDA_ACCOUNT_ID": "001-001-1234567-001", "OANDA_API_TOKEN": "t" * 32}
+    with pytest.raises(ConfigError, match="TRADESYS_ALLOW_LIVE_TRADING"):
+        default_adapter_factory("live", config.books.live, venue_context(config, clock, env))
+    (report,) = await run_emergency(
+        config,
+        flatten=True,
+        reason="margin call",
+        env=env,
+        adapter_factory=factory,
+        clock=clock,
+        sleep=VirtualSleep(clock),
+    )
+    assert built == ["oanda-live-live"]
+    assert report.ok and await account.venue.positions() == []
 
 
 async def test_a_simulated_book_needs_no_venue_only_the_kill_file(tmp_path, clock):
@@ -2785,25 +2966,6 @@ def test_the_text_format_appends_the_traceback(text_log):
     assert "KeyError: 'EUR_USD'" in text_log.lines[0]
 
 
-@pytest.fixture
-def root_logging():
-    """Give the root logger back as it was: setup_logging() rearranges it for the whole process."""
-    root = logging.getLogger()
-    handlers, level = list(root.handlers), root.level
-    access_level = logging.getLogger("aiohttp.access").level
-    yield root
-    for handler in list(root.handlers):
-        if handler not in handlers:
-            root.removeHandler(handler)
-            handler.close()
-    for handler in handlers:
-        if handler not in root.handlers:
-            root.addHandler(handler)
-    root.setLevel(level)
-    logging.getLogger("aiohttp.access").setLevel(access_level)
-    logging.captureWarnings(False)
-
-
 def file_lines(path: Path) -> list[dict[str, Any]]:
     for handler in logging.getLogger().handlers:
         handler.flush()
@@ -3029,6 +3191,12 @@ def test_reading_a_kill_file_written_by_hand(tmp_path, content, expected):
     path = tmp_path / KILL_FILE
     path.write_text(content, encoding="utf-8")
     assert read_kill_file(path) == expected
+
+
+def test_a_kill_file_under_a_path_that_cannot_exist_is_no_kill_file(tmp_path):
+    """A file where the data directory should be: nothing can be below it, so nothing is there."""
+    (tmp_path / "blocker").write_text("not a directory", encoding="utf-8")
+    assert read_kill_file(tmp_path / "blocker" / "var" / KILL_FILE) is None
 
 
 def test_a_kill_file_that_exists_but_cannot_be_read_still_halts(tmp_path):

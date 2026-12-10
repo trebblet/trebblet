@@ -15,7 +15,9 @@ import argparse
 import asyncio
 import contextlib
 import dataclasses
+import json
 import os
+import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -27,7 +29,7 @@ import aiohttp
 
 from tradesys import __version__
 from tradesys.config.loader import config_hash, load_config
-from tradesys.config.schema import AppConfig, OandaVenueConfig
+from tradesys.config.schema import AppConfig, OandaVenueConfig, PaperVenueConfig
 from tradesys.core.clock import SimClock, SystemClock
 from tradesys.core.errors import ConfigError, JournalCorruption, TradesysError
 from tradesys.core.serde import dumps
@@ -49,8 +51,41 @@ def _err(text: str) -> None:
     sys.stderr.write(text + "\n")
 
 
-def _ts(value: str | None) -> datetime | None:
-    return parse_ts(value) if value else None
+def _timestamp(value: str) -> datetime:
+    """An instant given on the command line: a date, or ISO-8601 with a time zone."""
+    text = value.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        text += "T00:00:00Z"  # a plain date is midnight UTC
+    try:
+        float(text)
+    except ValueError:
+        try:
+            return parse_ts(text)
+        except ValueError as exc:
+            reason = str(exc)
+    else:
+        reason = "a bare number is not accepted as a time"
+    raise argparse.ArgumentTypeError(f"{reason} - write it like 2026-03-10 or 2026-03-10T09:00:00Z")
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {number}")
+    return number
+
+
+def _positive_seconds(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number") from None
+    if not 0.0 < number < float("inf"):
+        raise argparse.ArgumentTypeError(f"must be a positive number of seconds, got {value}")
+    return number
 
 
 # ---------------------------------------------------------------------------
@@ -264,8 +299,8 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         run_backtest(
             config,
             data,
-            start=_ts(args.start),
-            end=_ts(args.end),
+            start=args.start,
+            end=args.end,
             journal_dir=args.out / "journal" if args.out and args.journal else None,
             stage=RolloutStage.FULL if args.full_stage else None,
             progress=_progress("backtest"),
@@ -284,7 +319,7 @@ def cmd_walk_forward(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     spec = WalkForwardSpec.load(args.spec)
     data = _load_bars(config, args.data)
-    result = asyncio.run(walk_forward(config, data, spec, start=_ts(args.start), end=_ts(args.end)))
+    result = asyncio.run(walk_forward(config, data, spec, start=args.start, end=args.end))
     text = render_walk_forward(result)
     _out(text)
     if args.out:
@@ -302,7 +337,7 @@ def cmd_gen_data(args: argparse.Namespace) -> int:
     instruments = config.instrument_map()
     calendar = TradingCalendar(config.sessions, config.system.rollover, NewsCalendar.empty())
     base = config.data.base_timeframe
-    end = _ts(args.end) or SystemClock().now().replace(minute=0, second=0, microsecond=0)
+    end = args.end or SystemClock().now().replace(minute=0, second=0, microsecond=0)
     market = SyntheticMarket(instruments, base, calendar, seed=args.seed)
     series: dict[str, list[Bar]] = {symbol: [] for symbol in instruments}
     for bar in market.bars(end - timedelta(days=args.days), end):
@@ -359,22 +394,43 @@ def cmd_fetch_history(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+class _NotTheEngine(Exception):
+    """Something answered on the control port, but not with what the engine sends."""
+
+
+def api_url(config: AppConfig, command: str) -> str:
+    """Where the engine's control API listens, as seen from this machine."""
+    host = config.control_api.host
+    if host in ("0.0.0.0", ""):
+        host = "127.0.0.1"  # bound to every address: reach it over loopback
+    elif host == "::":
+        host = "::1"
+    if ":" in host:
+        host = f"[{host}]"  # an IPv6 literal needs brackets inside a URL
+    return f"http://{host}:{config.control_api.port}/{command}"
+
+
 async def _api(
     config: AppConfig, method: str, command: str, body: Mapping[str, Any] | None = None
 ) -> tuple[int, Any]:
     from tradesys.ops.control_api import api_token
 
     token = api_token(config.control_api, os.environ)
-    host = config.control_api.host
-    if host in ("0.0.0.0", "::", ""):
-        host = "127.0.0.1"
-    url = f"http://{host}:{config.control_api.port}/{command}"
+    url = api_url(config, command)
     timeout = aiohttp.ClientTimeout(total=60.0 if command == "flatten" else 15.0)
     async with (
         aiohttp.ClientSession(timeout=timeout) as session,
         session.request(method, url, json=body, headers={"Authorization": f"Bearer {token}"}) as response,
     ):
-        return response.status, await response.json(content_type=None)
+        try:
+            text = await response.text()
+            payload = json.loads(text) if text.strip() else None
+        except ValueError:
+            raise _NotTheEngine(
+                f"unexpected reply from {url} (HTTP {response.status}, not JSON): "
+                "something other than the engine is answering on that port"
+            ) from None
+        return response.status, payload
 
 
 def _call(
@@ -385,7 +441,7 @@ def _call(
         return 0, {"error": "control_api is disabled in the configuration"}
     try:
         return asyncio.run(_api(config, method, command, body))
-    except ConfigError as exc:
+    except (ConfigError, _NotTheEngine) as exc:
         return 0, {"error": str(exc)}
     except (aiohttp.ClientError, TimeoutError, OSError) as exc:
         return 0, {"error": f"engine not reachable: {type(exc).__name__}: {exc}"}
@@ -414,28 +470,45 @@ def _print_summary(summary: Mapping[str, Any]) -> None:
         _out(f"  strategy {sid}: {health}")
 
 
+def _heartbeat(config: AppConfig) -> tuple[dict[str, Any] | None, float | None, Any]:
+    """The heartbeat file, its age in seconds (None: it carries no usable time), the safe mode."""
+    from tradesys.ops.process import HEARTBEAT_FILE, read_heartbeat
+
+    heartbeat = read_heartbeat(config.system.data_dir / HEARTBEAT_FILE)
+    if heartbeat is None:
+        return None, None, None
+    try:
+        age: float | None = (SystemClock().now() - parse_ts(str(heartbeat["wall_ts"]))).total_seconds()
+    except (KeyError, ValueError):
+        age = None
+    engine = heartbeat.get("engine")
+    return heartbeat, age, engine.get("halt_level") if isinstance(engine, dict) else None
+
+
 def cmd_status(args: argparse.Namespace) -> int:
-    from tradesys.ops.process import HEARTBEAT_FILE, read_heartbeat, read_kill_file
     from tradesys.ops.process import KILL_FILE as KILL
+    from tradesys.ops.process import read_kill_file
 
     config = load_config(args.config)
     status, payload = _call(config, "GET", "status" if args.json else "summary")
-    if status == 200:
-        if args.json:
-            _out(dumps(payload, indent=2))
-        else:
-            _print_summary(payload)
-        return EXIT_OK
+    if status == 200 and isinstance(payload, dict):
+        try:
+            if args.json:
+                _out(dumps(payload, indent=2))
+            else:
+                _print_summary(payload)
+            return EXIT_OK
+        except (KeyError, TypeError, AttributeError):
+            payload = {"error": f"{api_url(config, '')} answered, but not with an engine status"}
     _err(str(payload.get("error") if isinstance(payload, dict) else payload))
-    heartbeat = read_heartbeat(config.system.data_dir / HEARTBEAT_FILE)
+    # The engine cannot be asked: say what its files tell.
+    heartbeat, age, mode = _heartbeat(config)
     if heartbeat is None:
         _err("no heartbeat file: the engine has not run from this data directory")
+    elif age is None:
+        _err("the heartbeat file is unreadable")
     else:
-        age = (SystemClock().now() - parse_ts(str(heartbeat["wall_ts"]))).total_seconds()
-        engine = heartbeat.get("engine") or {}
-        _err(
-            f"last heartbeat {age:.0f}s ago (pid {heartbeat.get('pid')}), safe mode {engine.get('halt_level')}"
-        )
+        _err(f"last heartbeat {age:.0f}s ago (pid {heartbeat.get('pid')}), safe mode {mode}")
     if read_kill_file(config.system.data_dir / KILL) is not None:
         _err(f"kill file present: {config.system.data_dir / KILL}")
     return EXIT_ERROR
@@ -447,20 +520,14 @@ def cmd_health(args: argparse.Namespace) -> int:
     It reads the heartbeat file and nothing else, so it needs no token and still answers
     when the control API is disabled or unreachable.
     """
-    from tradesys.ops.process import HEARTBEAT_FILE, read_heartbeat
-
     config = load_config(args.config)
-    heartbeat = read_heartbeat(config.system.data_dir / HEARTBEAT_FILE)
+    heartbeat, age, mode = _heartbeat(config)
     if heartbeat is None:
         _err("no heartbeat: the engine is not running from this data directory, or is still starting")
         return EXIT_ERROR
-    try:
-        age = (SystemClock().now() - parse_ts(str(heartbeat["wall_ts"]))).total_seconds()
-    except (KeyError, ValueError):
+    if age is None:
         _err("unreadable heartbeat")
         return EXIT_ERROR
-    engine = heartbeat.get("engine")
-    mode = engine.get("halt_level") if isinstance(engine, dict) else None
     line = f"heartbeat {age:.0f}s old (pid {heartbeat.get('pid')}), safe mode {mode}"
     if age > config.watchdog.heartbeat_timeout_s:
         _err(f"{line}: STALE, the limit is {config.watchdog.heartbeat_timeout_s:g}s")
@@ -474,15 +541,32 @@ def cmd_kill(args: argparse.Namespace) -> int:
 
     config = load_config(args.config)
     path = config.system.data_dir / KILL_FILE
-    # The file first: it works with the engine down and survives every restart.
-    write_kill_file(path, args.reason, flatten=args.flatten)
-    _out(f"kill file written: {path}")
+    # The file first: it works with the engine down and survives every restart.  Failing to
+    # write it must not keep us from telling a running engine.
+    try:
+        write_kill_file(path, args.reason, flatten=args.flatten)
+    except OSError as exc:
+        written = False
+        _err(f"COULD NOT WRITE THE KILL FILE {path}: {type(exc).__name__}: {exc}")
+    else:
+        written = True
+        _out(f"kill file written: {path}")
     status, payload = _call(config, "POST", "kill", {"reason": args.reason, "flatten": args.flatten})
     if status == 200:
         _out("engine confirmed: kill switch engaged" + (" (flattening)" if args.flatten else ""))
+        if not written:
+            _err("without the kill file the engine stays halted, but remove the cause before relying on it")
+        return EXIT_OK
+    detail = payload.get("error") if isinstance(payload, dict) else payload
+    if not written:
+        _err(f"KILL SWITCH NOT ENGAGED: no kill file, and the engine did not confirm ({detail})")
+        return EXIT_ERROR
+    if not config.control_api.enabled:
+        # Nothing to ask: the file is the whole mechanism, and it is in place.
+        _out("the control API is disabled: a running engine reads the kill file within a second")
         return EXIT_OK
     _err(
-        f"engine did not confirm ({payload.get('error') if isinstance(payload, dict) else payload}); "
+        f"engine did not confirm ({detail}); "
         "the kill file takes effect within a second if it is running, and at its next start otherwise"
     )
     return EXIT_ERROR
@@ -528,15 +612,21 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
 def cmd_emergency(args: argparse.Namespace) -> int:
     from tradesys.ops.emergency import run_emergency
+    from tradesys.ops.process import KILL_FILE, read_kill_file
 
     config = load_config(args.config)
     reports = asyncio.run(run_emergency(config, flatten=args.flatten, reason=args.reason, env=os.environ))
-    _out(f"kill file written in {config.system.data_dir}")
+    path = config.system.data_dir / KILL_FILE
+    engaged = read_kill_file(path) is not None
+    if engaged:
+        _out(f"kill file in place: {path}")
+    else:
+        _err(f"THE KILL FILE COULD NOT BE WRITTEN ({path}): an engine that starts now will trade")
     if not reports:
-        _out("no real venue is configured: nothing to secure beyond the kill file")
+        _out("no real venue to secure: nothing to do beyond the kill file")
     for report in reports:
         _out(report.text())
-    return EXIT_OK if all(r.ok for r in reports) else EXIT_ERROR
+    return EXIT_OK if engaged and all(r.ok for r in reports) else EXIT_ERROR
 
 
 # ---------------------------------------------------------------------------
@@ -551,6 +641,9 @@ def cmd_verify_journal(args: argparse.Namespace) -> int:
     if directory is None:
         config = load_config(args.config)
         directory = config.system.data_dir / config.persistence.journal_dir
+    if not directory.is_dir():
+        _err(f"no journal directory at {directory}")
+        return EXIT_ERROR
     try:
         count = verify_journal(directory)
     except JournalCorruption as exc:
@@ -640,6 +733,10 @@ def cmd_promotion_check(args: argparse.Namespace) -> int:
     from tradesys.persistence.store import Store
 
     config = load_config(args.config)
+    known = sorted(strategy.id for strategy in config.strategies)
+    if args.strategy and args.strategy not in known:
+        _err(f"unknown strategy {args.strategy!r}; configured: {', '.join(known)}")
+        return EXIT_ERROR
     path = config.system.data_dir / config.persistence.sqlite_file
     if not path.exists():
         _err(f"no state store at {path}: nothing has been recorded yet")
@@ -657,7 +754,12 @@ def cmd_promotion_check(args: argparse.Namespace) -> int:
                 continue
             book = strategy.mode.value
             curve = store.equity_curve(book)
-            equity = float(curve[-1][1]) if curve else float(config.backtest.starting_cash)
+            # Without a recorded equity the reference is what the simulator started with; a
+            # real account's balance is not known here (0: percentages are then undefined).
+            book_cfg = config.books.get(strategy.mode)
+            venue = None if book_cfg is None else book_cfg.venue
+            started_with = float(venue.starting_cash) if isinstance(venue, PaperVenueConfig) else 0.0
+            equity = float(curve[-1][1]) if curve else started_with
             result = evaluate_gate(
                 strategy,
                 config.rollout.gates[gate_name],
@@ -706,8 +808,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--data", type=Path, help="directory of <SYMBOL>_<TF>.csv files (default: backtest.data_dir)"
     )
-    p.add_argument("--start", help="first decision time (ISO-8601 with timezone)")
-    p.add_argument("--end", help="last bar close (ISO-8601 with timezone)")
+    p.add_argument("--start", type=_timestamp, help="first decision time (a date, or ISO-8601 with zone)")
+    p.add_argument("--end", type=_timestamp, help="last bar close (a date, or ISO-8601 with zone)")
     p.add_argument("--out", type=Path, help="write summary.json, report.txt, trades.csv, equity_*.csv here")
     p.add_argument("--journal", action="store_true", help="also keep the run's audit journal under --out")
     p.add_argument("--full-stage", action="store_true", help="ignore guarded-stage scaling (research)")
@@ -715,19 +817,19 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("walk-forward", cmd_walk_forward, "rolling parameter selection scored on unseen data")
     p.add_argument("--spec", type=Path, required=True, help="walk-forward study (YAML)")
     p.add_argument("--data", type=Path)
-    p.add_argument("--start")
-    p.add_argument("--end")
+    p.add_argument("--start", type=_timestamp)
+    p.add_argument("--end", type=_timestamp)
     p.add_argument("--out", type=Path)
 
     p = add("gen-data", cmd_gen_data, "write synthetic bar files (for exercising the machinery only)")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--days", type=int, default=60)
-    p.add_argument("--end", help="end of the generated period (default: the current hour)")
+    p.add_argument("--days", type=_positive_int, default=60)
+    p.add_argument("--end", type=_timestamp, help="end of the generated period (default: the current hour)")
     p.add_argument("--seed", type=int, default=7)
 
     p = add("fetch-history", cmd_fetch_history, "download closed bars from OANDA into bar files")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--bars", type=int, default=20_000)
+    p.add_argument("--bars", type=_positive_int, default=20_000)
 
     add("health", cmd_health, "exit 0 while the engine's heartbeat is fresh (for probes; needs no token)")
 
@@ -780,7 +882,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--follow", action="store_true", help="keep running and project new records as they appear"
     )
-    p.add_argument("--interval", type=float, default=5.0, help="seconds between passes with --follow")
+    p.add_argument(
+        "--interval", type=_positive_seconds, default=5.0, help="seconds between passes with --follow"
+    )
     p.add_argument("--journal", type=Path, help="project this journal directory instead (e.g. a backtest's)")
     p.add_argument("--system", help="name to store the records under (default: system.name)")
     return parser
@@ -794,6 +898,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _err(str(exc))
         return EXIT_CONFIG
     except TradesysError as exc:
+        _err(f"{type(exc).__name__}: {exc}")
+        return EXIT_ERROR
+    except OSError as exc:  # a file that cannot be read or written: say which, without a traceback
         _err(f"{type(exc).__name__}: {exc}")
         return EXIT_ERROR
     except KeyboardInterrupt:

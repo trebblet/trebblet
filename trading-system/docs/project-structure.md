@@ -82,7 +82,7 @@ trading-system/
 │   │   ├── watchdog.py          external supervisor process
 │   │   ├── emergency.py         secure the venue without the engine
 │   │   ├── control.py, control_api.py   operator commands over HTTP, chat and CLI
-│   │   ├── alerts.py            log, Telegram, Discord, webhook, e-mail sinks; dedupe, rate limit
+│   │   ├── alerts.py            log, Telegram, Discord, webhook, e-mail sinks; one queue per sink
 │   │   ├── promotion.py         rollout gates
 │   │   ├── process.py           lock file, heartbeat file, kill file
 │   │   └── logging_setup.py     structured JSON logs with correlation fields
@@ -171,4 +171,4 @@ WHERE action = 'RESIZED' AND (c->>'passed')::boolean = false;
 | A strategy | Subclass `Strategy`, define `type_name` and a `Params` model, decorate with `@register`, import it in `strategies/__init__.py`, add a block to the configuration. | Risk, execution and orchestration are unaware of strategy types. |
 | A venue | Implement `BrokerAdapter` (submit, cancel, lookup by client id, open orders, positions, account, activity since a cursor) and a `Feed`; add a venue model to the schema and a branch in `engine/venues.py`. | The order manager, reconciler and risk engine work against the contract. |
 | A risk control | Add a gate or a cap in `risk/engine.py` with its own check name and reject code, and its limit to `RiskConfig`. | Decisions journal every check automatically. |
-| An alert channel | Implement `AlertSink.send`, add a sink model to the schema and a branch in `build_sinks`. | Dedupe, rate limiting and queueing are in the dispatcher. |
+| An alert channel | Implement `AlertSink.send`, add a sink model to the schema and a branch in `build_sinks`. | Dedupe, rate limiting, retries and a queue of its own are supplied by the dispatcher. |

@@ -14,11 +14,18 @@ Order of business:
    open *and stay protected by their stops*, which are deliberately not touched.
 
 Every step re-reads the venue before acting, so running it twice is harmless.
+
+It covers every book that is configured on a real venue, also one whose
+strategies are all switched off at the moment: what such a book left at the
+venue is still this system's to secure.  And because all of it only ever
+reduces risk, it does not ask for the acknowledgement that guards a real-money
+account against being traded by accident.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -31,7 +38,13 @@ from tradesys.core.instruments import FxRates
 from tradesys.core.timeutil import iso
 from tradesys.core.types import OrderRole, OrderType, Side, TimeInForce
 from tradesys.data.sessions import NewsCalendar, TradingCalendar
-from tradesys.engine.venues import AdapterFactory, VenueContext, default_adapter_factory
+from tradesys.engine.venues import (
+    LIVE_ACK_ENV,
+    LIVE_ACK_VALUE,
+    AdapterFactory,
+    VenueContext,
+    default_adapter_factory,
+)
 from tradesys.execution.broker.base import BrokerAdapter, BrokerOrderState, OrderRequest
 from tradesys.ops.process import KILL_FILE, write_kill_file
 
@@ -171,13 +184,20 @@ async def run_emergency(
     adapter_factory: AdapterFactory = default_adapter_factory,
     clock: Clock | None = None,
     sleep: Sleep = asyncio.sleep,
+    kill_file: bool = True,
 ) -> list[EmergencyReport]:
-    """Engage the persistent kill switch, then secure every real venue account."""
+    """Engage the persistent kill switch, then secure every real venue account.
+
+    ``kill_file=False`` leaves the kill switch as it is.  That is for tidying up at the
+    venue while no engine runs (a resting entry has nobody to protect what it opens)
+    without turning the next start into a halted one.
+    """
     clock = clock or SystemClock()
-    try:
-        write_kill_file(config.system.data_dir / KILL_FILE, reason, flatten=flatten)
-    except OSError as exc:  # a full or read-only disk must not stop us reaching the venue
-        log.error("could not write the kill file: %s", exc)
+    if kill_file:
+        try:
+            write_kill_file(config.system.data_dir / KILL_FILE, reason, flatten=flatten)
+        except OSError as exc:  # a full or read-only disk must not stop us reaching the venue
+            log.error("could not write the kill file: %s", exc)
     instruments = config.instrument_map()
     ctx = VenueContext(
         config,
@@ -185,20 +205,35 @@ async def run_emergency(
         FxRates(config.system.account_currency, instruments, config.system.static_fx_rates),
         clock,
         TradingCalendar(config.sessions, config.system.rollover, NewsCalendar.empty()),
-        env,
+        # Cancelling entries and closing positions reduces risk.  The acknowledgement exists
+        # to stop real money being put at risk by accident, and must not stand in the way.
+        {**env, LIVE_ACK_ENV: LIVE_ACK_VALUE},
     )
+    in_use = set(config.active_modes())
     reports: list[EmergencyReport] = []
-    for mode in config.active_modes():
-        book_cfg = config.books.get(mode)
-        if book_cfg is None or book_cfg.venue.type == "paper":
-            continue  # the simulator holds no real exposure; the kill file is enough
+    # Books on the simulator hold no real exposure: for them the kill file is enough.
+    for mode, book_cfg in config.books.on_real_venues():
         report = EmergencyReport(mode.value, book_cfg.venue.type)
         try:
             adapter = adapter_factory(mode.value, book_cfg, ctx)
+        except TradesysError as exc:
+            if mode not in in_use:
+                # No strategy trades it and it cannot be opened from here (typically: no
+                # credentials on this machine).  Nothing says this system ever used it.
+                log.info(
+                    "emergency: book %s is not in use and cannot be opened (%s): skipped", mode.value, exc
+                )
+                continue
+            report.errors.append(f"cannot reach the venue: {type(exc).__name__}: {exc}")
+            reports.append(report)
+            continue
+        try:
             await adapter.connect()
         except (TradesysError, OSError) as exc:
             report.errors.append(f"cannot reach the venue: {type(exc).__name__}: {exc}")
             reports.append(report)
+            with contextlib.suppress(Exception):
+                await adapter.close()
             continue
         try:
             report = await secure_venue(

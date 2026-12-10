@@ -276,6 +276,9 @@ reaction is always to stop opening risk.
 | Anything else escapes the core loop | runner | fault journalled and alerted, exit status 70; the watchdog restarts the engine |
 | Engine hung or dead | watchdog | restart with back-off; state is rebuilt and reconciled before data flows |
 | Restarts keep failing | watchdog | kill switch engaged, resting entries cancelled, positions flattened (configurable), critical alert |
+| Engine refuses its configuration | watchdog | no restart (exit status 78); entries an earlier engine left resting at a real venue are cancelled |
+| Stop requested while no engine is up to shut down cleanly | watchdog | resting entries cancelled at a real venue (nothing would place a stop for their fills); the kill switch is left alone |
+| An alert channel stops answering | alert dispatcher | that sink's own queue backs up and overflows; every other sink, and trading, carry on |
 | Disk nearly full | watchdog | kill switch engaged: no disk means no audit trail |
 | State stamped later than the clock | engine start-up | refuses to start (exit status 78) rather than trade on a clock it cannot trust |
 

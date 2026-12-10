@@ -12,7 +12,7 @@ import copy
 import json
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -583,10 +583,3 @@ def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
-
-
-Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
-
-
-def flatten(items: Iterable[Iterable[Any]]) -> list[Any]:
-    return [item for group in items for item in group]

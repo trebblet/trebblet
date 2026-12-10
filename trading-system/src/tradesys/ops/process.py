@@ -111,7 +111,7 @@ def read_kill_file(path: Path) -> tuple[bool, str] | None:
     """
     try:
         words = path.read_text(encoding="utf-8", errors="replace").split()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):  # the second: its directory does not exist either
         return None
     except OSError:
         # The file exists but cannot be read: err on the side of stopping.

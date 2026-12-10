@@ -157,6 +157,15 @@ are refused rather than silently merged.
   Without an account, `tradesys gen-data -c config/system.yaml --out data --days 60` writes
   synthetic bars. They exercise the machinery; they say nothing about any strategy's edge.
 
+  Bar files of your own are `<SYMBOL>_<TIMEFRAME>.csv` (for example `EUR_USD_M5.csv`) in UTF-8
+  with the header `timestamp,open,high,low,close,volume`, where `timestamp` is the bar's
+  opening time in ISO-8601 with a zone, and rows are in increasing time order. A file that is
+  not so (another encoding, a missing column, a value that is not a number, rows out of
+  order) is refused with the file and line named, not repaired. Implausible prices in a
+  well-formed file are judged by the data guard at run time, exactly as live data is.
+  `--start` and `--end` take a date (`2026-03-10`, midnight UTC) or a full timestamp with a
+  zone.
+
 - [ ] **Walk-forward, not in-sample tuning.** `tradesys walk-forward -c config/system.yaml
       --spec config/walk_forward.example.yaml --data data --out research/wf1` selects parameters
       on each training window and scores them only on the window that follows. Judge a strategy
@@ -195,11 +204,19 @@ ts status -c /etc/tradesys/system.yaml          # safe mode, halts, books, strat
 | 0 | Clean stop (`ts stop`, SIGTERM) | exits 0 | stays stopped |
 | 70 | Engine fault | restarts the engine with back-off; after `max_restarts` inside `restart_window_s` it engages the kill switch, secures the venue itself (cancels resting entries; closes positions if `flatten_on_recovery_failure`) and exits 70 | restarts the watchdog a few times; the engine then starts halted, because the kill file is still there |
 | 75 | Another engine holds the data directory | waits `startup_grace_s`, then exits 75 | restarts |
-| 78 | Configuration or credentials refused | exits 78 without restarting | **not restarted**: fix the configuration |
+| 78 | Configuration or credentials refused | exits 78 without restarting; with a real venue configured it first cancels the entry orders an earlier engine may have left resting (`ENTRIES_CANCELLED`) | **not restarted**: fix the configuration |
 
 On a clean stop the engine cancels its resting entry orders at a real venue. Open positions
 stay open and **keep their protective orders at the venue**; they are picked up again at the
 next start.
+
+If the watchdog is told to stop while there is no engine to shut down cleanly (it had
+crashed and was waiting to be restarted, or it ignored SIGTERM and was killed), the watchdog
+cancels those resting entries itself and says so (`STOPPED_WITHOUT_ENGINE`, then
+`ENTRIES_CANCELLED`): an entry that fills while nothing is running would have no stop placed
+for it. The kill switch is not touched, so the next start is an ordinary one. If the venue
+cannot be reached for this, the alert is `EMERGENCY_INCOMPLETE`, the watchdog exits 70, and
+the venue's own order list is the place to look.
 
 ## 6. Operate
 
@@ -219,8 +236,18 @@ All of these act on the running engine through the control API on loopback, and 
 | `ts promotion-check -c CFG [--strategy S]` | Measure recorded results against the next rollout gate. Reads the state store; needs no running engine. |
 | `ts verify-journal -c CFG` | Verify the audit journal's hash chain from the first record. |
 
-With `commands: true` on the Telegram sink, `/status`, `/halt`, `/resume`, `/kill` and
-`/flatten` are accepted from the configured chat and from nowhere else.
+With `commands: true` on the Telegram sink, `/status`, `/halt`, `/resume`, `/kill`,
+`/flatten`, `/reinstate` and `/reload` are accepted from the configured chat and from nowhere
+else. Three things to know about that channel:
+
+- **Everybody in the configured chat can command the system.** Make it a private chat with the
+  bot, or a group that holds operators only.
+- A command that waited more than two minutes for the engine (it was down, or restarting) is
+  **not run** when the engine comes back; the chat is told which commands were ignored. The
+  exceptions are `/kill` and `/halt`, which are honoured however late they are read, exactly
+  like a kill file written while the engine was down.
+- In a group with several bots, a command addressed to another bot (`/status@other_bot`) is
+  ignored.
 
 Changing a strategy's `mode` or `stage`, the strategy set, instruments, venues or timeframes
 needs a restart, so that warm-up, subscriptions and reconciliation run against the new shape.
@@ -327,12 +354,27 @@ reinstates it.
 | Something looks wrong | `ts kill -c CFG` | `EMERGENCY_HALT`: no new entries, resting entry orders cancelled. **Positions stay open with their stops.** |
 | Get out now | `ts kill -c CFG --flatten` | `FLATTEN_AND_HALT`: as above, and every position is closed with reduce-only market orders. |
 | The engine is down or unresponsive | `ts kill` still works | The kill file is written first, so an engine that starts later starts halted. |
-| The engine is down and positions must be secured | `ts emergency -c CFG [--flatten]` | Talks to the venue directly, without the engine: kill file, cancel this system's resting entries, optionally close positions. Safe to run twice. |
+| The engine is down and positions must be secured | `ts emergency -c CFG [--flatten]` | Talks to the venue directly, without the engine: kill file, cancel this system's resting entries, optionally close positions. Safe to run twice. Covers every book configured on a real venue, also one whose strategies are switched off. Exits 0 only if the kill file is in place and every venue was secured. |
 | No shell | Telegram `/kill`, or create an empty file named `KILL` in the data directory | The engine watches for the file. |
 | Planned freeze | `risk.kill_switch: halt` (or `flatten`) and `ts reload` | Engaged at every start and reload while the flag is set. To end it: set the flag back to `"off"`, `ts reload`, then `ts resume`. |
 
 The four ways in (API, command line, file, configuration flag) all end in the same halt, and
 the watchdog uses the same path when it gives up on restarting the engine.
+
+About the kill file itself:
+
+- Its first word decides: `FLATTEN` closes positions as well, anything else (or an empty file)
+  halts and keeps them. The rest is the reason. `echo FLATTEN margin call > KILL` works.
+- **A flatten is never withdrawn by a later, milder kill.** `ts kill` after `ts kill --flatten`
+  leaves `FLATTEN` in the file: the first request may not have been carried out yet. The way to
+  withdraw it is to remove the file (`ts resume --remove-kill-file`).
+- `ts kill` exits 0 when the engine confirmed, or when the control API is disabled and the file
+  was written. It exits 1 when the file is written but a configured engine did not confirm
+  (it is down: the file takes effect at its next start), and says `KILL SWITCH NOT ENGAGED` if
+  neither the file nor the engine could be reached.
+- `ts emergency` does not need `TRADESYS_ALLOW_LIVE_TRADING`: cancelling entries and closing
+  positions only ever reduces risk, and must not fail for want of an acknowledgement that
+  exists to stop risk being *taken* by accident. It does need the venue credentials.
 
 **Resuming** is deliberately a separate, explicit act:
 
@@ -356,9 +398,9 @@ Every other halt keeps its own rule, and `ts status` lists each one with its key
 
 | Severity | Meaning | Examples | Response |
 |---|---|---|---|
-| CRITICAL | The system has stopped taking risk, or cannot guarantee protection | `KILL_SWITCH`, `ENGINE_FAULT`, `ENGINE_REFUSED_TO_START`, `BROKER_AUTH_FAILED`, `RECOVERY_FAILED`, `FLATTEN_FAILED`, `FLATTEN_INCOMPLETE`, `EMERGENCY_FAILED`, `DISK_LOW`, `STRATEGY_FAULT` | Look now. Check positions at the venue itself. |
-| ERROR | Degraded; entries are halted where the fault is | `FEED_STALE`, `FEED_DISCONNECTED`, `BROKER_LINK_DOWN`, `RECONCILIATION_UNREACHABLE`, `ENGINE_RESTART`, `ENGINE_UNHEALTHY`, `NEWS_CALENDAR_STALE`, `STRATEGY_HEALTH`, `FOREIGN_FILL`, `CONFIG_RELOAD_REFUSED` | Look today. Most clear themselves; find out why it happened. |
-| WARNING | Handled, worth knowing | `DATA_GAP`, `UNEXPECTED_FILL`, `ORDER_OUTCOME_UNKNOWN`, `STOP_UPDATE_FAILED`, `TAKE_PROFIT_NOT_PLACED`, `UNMANAGED_POSITION`, `CONFIG_RELOADED`, `MANUAL_HALT`, `RESUMED`, `PROBATION`, `WEEKEND_FLATTEN` | Read at the next review. |
+| CRITICAL | The system has stopped taking risk, or cannot guarantee protection | `KILL_SWITCH`, `ENGINE_FAULT`, `ENGINE_REFUSED_TO_START`, `BROKER_AUTH_FAILED`, `RECOVERY_FAILED`, `EMERGENCY_DONE`, `EMERGENCY_INCOMPLETE`, `EMERGENCY_FAILED`, `FLATTEN_FAILED`, `FLATTEN_INCOMPLETE`, `DISK_LOW`, `STRATEGY_FAULT` | Look now. Check positions at the venue itself. `EMERGENCY_INCOMPLETE` and `EMERGENCY_FAILED` mean the venue could not be secured automatically: do it by hand. |
+| ERROR | Degraded; entries are halted where the fault is | `FEED_STALE`, `FEED_DISCONNECTED`, `BROKER_LINK_DOWN`, `RECONCILIATION_UNREACHABLE`, `ENGINE_RESTART`, `ENGINE_UNHEALTHY`, `STOPPED_WITHOUT_ENGINE`, `NEWS_CALENDAR_STALE`, `STRATEGY_HEALTH`, `FOREIGN_FILL`, `CONFIG_RELOAD_REFUSED` | Look today. Most clear themselves; find out why it happened. |
+| WARNING | Handled, worth knowing | `DATA_GAP`, `UNEXPECTED_FILL`, `ORDER_OUTCOME_UNKNOWN`, `STOP_UPDATE_FAILED`, `TAKE_PROFIT_NOT_PLACED`, `UNMANAGED_POSITION`, `ENTRIES_CANCELLED`, `CONFIG_RELOADED`, `MANUAL_HALT`, `RESUMED`, `PROBATION`, `WEEKEND_FLATTEN` | Read at the next review. |
 | INFO | Activity | `ENGINE_STARTED`, `FILL`, `TRADE_CLOSED`, `ENTRY_REJECTED`, `EOD_SUMMARY`, `FEED_RECOVERED` | None. |
 
 The end-of-day summary (`EOD_SUMMARY`, at `system.rollover`) carries, for each book, the day's
@@ -367,8 +409,11 @@ without one is itself a signal: alert on the absence in whatever receives your a
 
 Identical alerts inside `alerts.dedup_window_s` collapse into one, and `max_per_minute` bounds a
 storm of everything below CRITICAL; critical alerts are never rate-limited. An unreachable sink
-never blocks trading: alerts queue, and what was collapsed, dropped or could not be delivered is
-counted in `ts status --json` under `runner.alerts`.
+never blocks trading, and never another sink: every sink has its own queue (`queue_size`
+alerts) and its own delivery task, so a chat server that stops answering delays only itself,
+also in the last seconds of a shutdown. When a queue is full, ordinary alerts for that sink are
+dropped and a critical alert pushes out the oldest ordinary one. What was collapsed, dropped
+or could not be delivered is counted in `ts status --json` under `runner.alerts`.
 
 ## 10. Failure drills
 
@@ -382,8 +427,8 @@ alert path.
       position open. Expect `ENGINE_RESTART`, a new pid, the position and its stop unchanged,
       and no duplicate order.
 - [ ] **Bad configuration.** Break the file, `sudo systemctl restart tradesys`. Expect
-      `ENGINE_REFUSED_TO_START`, exit status 78, and no restart loop. `validate-config` shows
-      the reason.
+      `ENGINE_REFUSED_TO_START`, exit status 78, and no restart loop (on a real venue also
+      `ENTRIES_CANCELLED`). `validate-config` shows the reason.
 - [ ] **Bad reload.** Change `instruments` and `ts reload`. Expect `CONFIG_RELOAD_REFUSED` and
       an unchanged policy version in `ts status`.
 - [ ] **Feed loss.** Block the venue's hosts for a minute. Expect `FEED_STALE` or
@@ -501,3 +546,9 @@ Limitations to keep in mind while operating:
   `start` needs a fresh `system.data_dir` each time.
 - **One host.** There is no hot standby. The protection against a dead host is that every
   position has its stop at the venue, and that the engine recovers its state on restart.
+- **What the hash chain proves.** Every journal record carries the hash of the one before it,
+  so an edited, removed or reordered record inside the chain is found by `verify-journal`, and
+  so is a line cut short anywhere but at the very end of the newest file. Records removed from
+  the *end* leave a shorter chain that still verifies. What pins the end is a copy held
+  somewhere else: the backups of section 11, or the PostgreSQL mirror, whose cursor remembers
+  the last sequence number and hash it has seen.

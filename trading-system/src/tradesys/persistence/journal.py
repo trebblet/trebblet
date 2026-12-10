@@ -213,13 +213,18 @@ def read_journal(
     which is what keeps following a long journal cheap.
     """
     first = _file_name(since_ts[:10].replace("-", "")) if since_ts else ""
-    for path in sorted(directory.glob("journal-*.jsonl")):
-        if path.name < first:
-            continue
+    files = [path for path in sorted(directory.glob("journal-*.jsonl")) if path.name >= first]
+    for path in files:
         with path.open("rb") as handle:
             for line_no, raw in enumerate(handle, start=1):
                 if not raw.endswith(b"\n"):
-                    return  # torn tail: the writer may still be appending
+                    if path == files[-1]:
+                        return  # torn tail: the writer may still be appending
+                    # The writer only ever leaves a cut line at the very end of its newest
+                    # file.  Anywhere else, records are missing.
+                    raise JournalCorruption(
+                        f"{path}:{line_no}: record cut short in a file that is not the newest"
+                    )
                 try:
                     obj = json.loads(raw)
                     record = JournalRecord(

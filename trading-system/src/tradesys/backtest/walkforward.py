@@ -55,7 +55,7 @@ class WalkForwardSpec(BaseModel):
         try:
             raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
             return WalkForwardSpec.model_validate(raw)
-        except (OSError, yaml.YAMLError, ValidationError) as exc:
+        except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as exc:
             raise ConfigError(f"cannot load walk-forward study {path}: {exc}") from exc
 
 

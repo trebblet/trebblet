@@ -253,11 +253,21 @@ class Watchdog:
             if self._stopping:
                 return await self._stopped_without_clean_shutdown(why)
             if by_itself and code == EXIT_CONFIG:
+                real = self._has_real_venue()
                 await self._alert(
                     Severity.CRITICAL,
                     "ENGINE_REFUSED_TO_START",
-                    "the engine rejected its configuration or credentials; not restarting (see its log)",
+                    "the engine rejected its configuration or credentials; not restarting (see its log)"
+                    + (". Cancelling the entry orders still resting at the venue." if real else ""),
                 )
+                if real:
+                    # An engine that ran before (and crashed, or was replaced) may have left
+                    # entries resting.  With no engine coming back, nobody would protect
+                    # what they open.  Positions keep their stops; the kill switch is not
+                    # touched, so that the corrected configuration starts normally.
+                    await self._secure(
+                        "watchdog: the engine refused to start", flatten=False, kill_file=False
+                    )
                 return EXIT_CONFIG
             if by_itself and code == EXIT_LOCKED:
                 # Another engine still owns the data directory (it may be shutting down).
@@ -291,16 +301,14 @@ class Watchdog:
             backoff = min(max(backoff, 0.5) * 2.0, max(self.cfg.restart_backoff_max_s, backoff))
 
     def _has_real_venue(self) -> bool:
-        for mode in self.config.active_modes():
-            book = self.config.books.get(mode)
-            if book is not None and book.venue.type != "paper":
-                return True
-        return False
+        return bool(self.config.books.on_real_venues())
 
-    async def _secure(self, reason: str, *, flatten: bool) -> bool:
+    async def _secure(self, reason: str, *, flatten: bool, kill_file: bool = True) -> bool:
         """Run the emergency procedure and report it.  True when the venue is secured."""
         try:
-            reports = await self._emergency(self.config, flatten=flatten, reason=reason, env=self._env)
+            reports = await self._emergency(
+                self.config, flatten=flatten, reason=reason, env=self._env, kill_file=kill_file
+            )
         except Exception as exc:
             await self._alert(
                 Severity.CRITICAL,
@@ -309,12 +317,15 @@ class Watchdog:
             )
             return False
         clean = all(report.ok for report in reports)
-        summary = "; ".join(report.text() for report in reports) or "no real venue is configured"
-        await self._alert(
-            Severity.CRITICAL,
-            "EMERGENCY_DONE" if clean else "EMERGENCY_INCOMPLETE",
-            summary + ("" if clean else " - MANUAL ACTION REQUIRED"),
-        )
+        summary = "; ".join(report.text() for report in reports) or "nothing to secure at a real venue"
+        if not clean:
+            await self._alert(
+                Severity.CRITICAL, "EMERGENCY_INCOMPLETE", f"{summary} - MANUAL ACTION REQUIRED"
+            )
+        elif kill_file:
+            await self._alert(Severity.CRITICAL, "EMERGENCY_DONE", summary)
+        else:
+            await self._alert(Severity.WARNING, "ENTRIES_CANCELLED", summary)
         return clean
 
     async def _stopped_without_clean_shutdown(self, why: str) -> int:
@@ -322,7 +333,8 @@ class Watchdog:
 
         The engine's own shutdown cancels its resting entry orders.  It did not run, so
         on a real venue those orders may still be resting with nobody to protect what
-        they open.  Positions are left alone: they have their stops at the venue.
+        they open.  Positions are left alone: they have their stops at the venue.  The
+        kill switch is not touched: the next start recovers and reconciles as usual.
         """
         if not self._has_real_venue():
             log.info("stop requested (engine %s); watchdog exiting", why)
@@ -331,10 +343,11 @@ class Watchdog:
             Severity.ERROR,
             "STOPPED_WITHOUT_ENGINE",
             f"stop requested while no engine could shut down cleanly (engine {why}). "
-            "Engaging the kill switch and cancelling resting entries at the venue; "
-            "the next start will be halted until it is resumed.",
+            "Cancelling the entry orders still resting at the venue; positions keep their stops.",
         )
-        secured = await self._secure(f"watchdog: stopped while the engine was down ({why})", flatten=False)
+        secured = await self._secure(
+            f"watchdog: stopped while the engine was down ({why})", flatten=False, kill_file=False
+        )
         return EXIT_OK if secured else EXIT_FAULT
 
     async def _give_up(self, why: str) -> int:

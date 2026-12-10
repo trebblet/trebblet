@@ -453,7 +453,9 @@ alerts:
     #   min_severity: warning
     #   bot_token_env: TELEGRAM_BOT_TOKEN
     #   chat_id_env: TELEGRAM_CHAT_ID
-    #   commands: true             # /status /halt /resume /kill /flatten from that chat only
+    #   commands: true             # /status /halt /resume /kill /flatten from that chat only -
+    #                              # and from EVERY member of it: use a private chat with the
+    #                              # bot, or a group of operators only
     # - {type: discord, min_severity: warning, webhook_url_env: DISCORD_WEBHOOK_URL}
     # - {type: webhook, min_severity: error, url_env: ALERT_WEBHOOK_URL, token_env: ALERT_WEBHOOK_TOKEN}
     # - type: email
@@ -470,7 +472,7 @@ alerts:
   eod_summary: true                # sent at each rollover
   dedup_window_s: 60               # identical alerts inside this window collapse into one
   max_per_minute: 30
-  queue_size: 1000
+  queue_size: 1000                 # per sink: a channel that stops answering fills only its own
 
 # HTTP control plane.  Keep it on the loopback interface; every route except
 # /health needs the bearer token (at least 16 characters) from this variable.

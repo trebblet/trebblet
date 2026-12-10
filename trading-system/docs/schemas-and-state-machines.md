@@ -277,7 +277,7 @@ owners if the condition still holds.
 
 | Key | Raised by | Level | Scope | Clears |
 | --- | --- | --- | --- | --- |
-| `kill_switch` | API, CLI, kill file, configuration flag, chat command | `HALT_NEW_ENTRIES` or `FLATTEN_AND_HALT` | global | manual |
+| `kill_switch` | API, CLI, kill file, configuration flag, chat command | `EMERGENCY_HALT` or `FLATTEN_AND_HALT` | global | manual |
 | `manual:<scope>:<target or all>` | `tradesys halt` | as requested | as requested | manual |
 | `breaker:daily_loss:<book>` | daily loss limit | `HALT_ENTRIES_TODAY` | book | next trading day |
 | `breaker:max_drawdown:<book>` | drawdown limit | `EMERGENCY_HALT` or `FLATTEN_AND_HALT` | book | manual |
@@ -370,6 +370,12 @@ One JSON object per line in `journal/journal-YYYYMMDD.jsonl`:
 hash. `tradesys verify-journal` re-computes the chain and reports the first record that does not
 fit.
 
+A crash can leave one unfinished line at the very end of the newest file. The writer moves it
+aside (`torn-records.log`) at the next start, and readers stop in front of it. A line cut short
+anywhere else means records are missing, and is reported as corruption. The chain proves the
+order and the content of what it holds; it cannot show that records were removed from its end,
+which is what a copy elsewhere (a backup, the PostgreSQL mirror's cursor) is for.
+
 | Type | Written when |
 | --- | --- |
 | `ENGINE_START`, `ENGINE_STOP`, `ENGINE_FAULT` | the process starts, stops, or dies of an internal error |
@@ -421,7 +427,7 @@ before the engine continues.
 | 0 | clean stop (operator, signal, or the end of a replay) | exits as well |
 | 70 | internal fault: state can no longer be trusted | restart with back-off |
 | 75 | another engine holds the data directory | wait and retry during the start-up grace, then give up |
-| 78 | configuration or credentials refused | do not restart; alert |
+| 78 | configuration or credentials refused | do not restart; alert; cancel entries an earlier engine left resting at a real venue |
 
 Files in `system.data_dir`:
 
@@ -429,7 +435,7 @@ Files in `system.data_dir`:
 | --- | --- |
 | `engine.lock` | single-instance lock |
 | `heartbeat.json` | written by the core loop; a wedged loop goes stale even if the process lives |
-| `KILL` | kill switch. First word `HALT` or `FLATTEN`, the rest is the reason; an empty file means halt |
+| `KILL` | kill switch. First word `HALT` or `FLATTEN`, the rest is the reason; an empty file means halt. Written durably; a later halt never replaces a `FLATTEN` |
 | `state.sqlite` | state store |
 | `journal/` | audit journal |
 | `logs/` | structured JSON log, rotated |

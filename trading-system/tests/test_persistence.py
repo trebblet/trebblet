@@ -167,6 +167,49 @@ def test_journal_repairs_torn_tail_without_losing_it(tmp_path: Path) -> None:
     assert b'"type":"FI' in (tmp_path / "torn-records.log").read_bytes()
 
 
+def two_days(tmp_path: Path) -> tuple[Path, Path]:
+    clock = SimClock(T0)
+    journal = Journal(tmp_path, clock, fsync="never")
+    journal.append("ORDER", {"n": 1})
+    journal.append("ORDER", {"n": 2})
+    clock.advance(86_400)
+    journal.append("ORDER", {"n": 3})
+    journal.append("ORDER", {"n": 4})
+    journal.close()
+    older, newest = sorted(tmp_path.glob("journal-*.jsonl"))
+    return older, newest
+
+
+def cut_last_line(path: Path) -> None:
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) - 20])
+
+
+def test_a_reader_stops_quietly_at_a_line_the_writer_has_not_finished(tmp_path: Path) -> None:
+    """The newest file may be read while it is being written: its cut tail is not an error."""
+    _older, newest = two_days(tmp_path)
+    cut_last_line(newest)
+    assert [record.payload["n"] for record in read_journal(tmp_path)] == [1, 2, 3]
+    assert verify_journal(tmp_path) == 3
+
+
+def test_a_cut_line_anywhere_but_the_end_of_the_newest_file_is_corruption(tmp_path: Path) -> None:
+    """Records are missing there, and what follows must not be passed off as the whole journal."""
+    older, _newest = two_days(tmp_path)
+    cut_last_line(older)
+    with pytest.raises(JournalCorruption, match="cut short"):
+        verify_journal(tmp_path)
+    with pytest.raises(JournalCorruption, match="cut short"):
+        list(read_journal(tmp_path))
+
+
+def test_a_follower_that_skips_old_files_still_reads_the_newest(tmp_path: Path) -> None:
+    older, newest = two_days(tmp_path)
+    cut_last_line(older)  # damage in a file the follower no longer opens does not stop it
+    third = json.loads(newest.read_text().splitlines()[0])
+    assert [r.seq for r in read_journal(tmp_path, after_seq=3, since_ts=third["ts"])] == [4]
+
+
 def test_journal_refuses_unreadable_complete_last_record(tmp_path: Path) -> None:
     (tmp_path / "journal-20260310.jsonl").write_bytes(b"not json at all\n")
     with pytest.raises(JournalCorruption):

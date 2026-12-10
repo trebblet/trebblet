@@ -31,6 +31,13 @@ def iso(dt: datetime) -> str:
     return ensure_utc(dt).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _from_epoch(seconds: float) -> datetime:
+    try:
+        return EPOCH + timedelta(seconds=seconds)
+    except (OverflowError, ValueError) as exc:  # infinite, not a number, or beyond year 9999
+        raise ValueError(f"timestamp out of range: {seconds!r}") from exc
+
+
 def parse_ts(value: str | int | float | datetime) -> datetime:
     """Parse an ISO-8601 / RFC-3339 string or epoch-seconds number into UTC.
 
@@ -41,15 +48,17 @@ def parse_ts(value: str | int | float | datetime) -> datetime:
     if isinstance(value, bool):
         raise ValueError("bool is not a timestamp")
     if isinstance(value, int | float):
-        return EPOCH + timedelta(seconds=float(value))
+        return _from_epoch(float(value))
     text = value.strip()
     if not text:
         raise ValueError("empty timestamp")
     try:
         # Epoch seconds delivered as a string ("1700000000.000000000").
-        return EPOCH + timedelta(seconds=float(text))
+        seconds = float(text)
     except ValueError:
         pass
+    else:
+        return _from_epoch(seconds)
     if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     # Trim fractional seconds to microsecond precision.
