@@ -1,0 +1,89 @@
+# tradesys - container deployment.  Run every command from trading-system/.
+#
+#   cp .env.example .env                      # then fill it in; chmod 600 .env
+#   cp config/system.example.yaml config/system.yaml
+#   # in config/system.yaml:   system.data_dir: /var/lib/tradesys
+#   docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
+#
+# Operate it from inside the container, where the control API listens on loopback:
+#
+#   docker compose --env-file .env -f deploy/docker-compose.yml exec engine \
+#       tradesys status -c /etc/tradesys/system.yaml
+#
+# The PostgreSQL mirror is optional and the engine does not depend on it in any way:
+#
+#   docker compose --env-file .env -f deploy/docker-compose.yml --profile mirror up -d
+#
+# It needs  persistence.postgres_dsn_env: TRADESYS_POSTGRES_DSN  in the configuration
+# and TRADESYS_POSTGRES_PASSWORD in .env.
+#
+# Behind a TLS-inspecting proxy, build the image first as deploy/Dockerfile describes.
+
+name: tradesys
+
+services:
+  engine:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: tradesys:local
+    init: true
+    # The watchdog restarts the engine itself.  Docker only restarts the watchdog, and
+    # only a few times: when it gives up it has engaged the kill switch and wants a person.
+    restart: on-failure:5
+    # Longer than watchdog.term_grace_s: a clean stop cancels resting entries first.
+    stop_grace_period: 60s
+    env_file:
+      - ../.env
+    volumes:
+      - ../config:/etc/tradesys:ro
+      - tradesys-data:/var/lib/tradesys
+    # No published ports.  Publishing the control API means binding it beyond loopback
+    # (control_api.host); do that only behind a reverse proxy with TLS.
+    logging:
+      driver: json-file
+      options: {max-size: "50m", max-file: "5"}
+
+  postgres:
+    profiles: ["mirror"]
+    # With the TimescaleDB image (timescale/timescaledb:latest-pg16) the equity table can
+    # be made a hypertable; see docs/project-structure.md.  Plain PostgreSQL is what was tested.
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tradesys
+      POSTGRES_PASSWORD: ${TRADESYS_POSTGRES_PASSWORD:?set TRADESYS_POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: tradesys
+    volumes:
+      - tradesys-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tradesys -d tradesys"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  projector:
+    profiles: ["mirror"]
+    image: tradesys:local
+    init: true
+    command: ["project", "-c", "/etc/tradesys/system.yaml", "--follow"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Key/value form, so the password needs no URL escaping (no spaces or quotes in it).
+      TRADESYS_POSTGRES_DSN: >-
+        host=postgres port=5432 dbname=tradesys user=tradesys
+        password=${TRADESYS_POSTGRES_PASSWORD:-}
+    volumes:
+      - ../config:/etc/tradesys:ro
+      # It only reads here (complete journal lines, and the state store in query-only
+      # mode), but SQLite needs to open its shared-memory file to read a live database.
+      - tradesys-data:/var/lib/tradesys
+    healthcheck:
+      disable: true
+
+volumes:
+  tradesys-data:
+  tradesys-pg:

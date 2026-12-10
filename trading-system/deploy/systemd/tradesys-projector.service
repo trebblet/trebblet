@@ -1,0 +1,45 @@
+# tradesys - optional PostgreSQL mirror of the audit journal.
+#
+# Needs persistence.postgres_dsn_env in the configuration and that variable in
+# /etc/tradesys/tradesys.env.  The engine does not depend on this unit: stop it,
+# restart it or lose the database, and trading is unaffected.  It continues from its
+# cursor, so nothing is projected twice and nothing is skipped.
+
+[Unit]
+Description=tradesys journal projection to PostgreSQL
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=tradesys
+Group=tradesys
+WorkingDirectory=/var/lib/tradesys
+EnvironmentFile=/etc/tradesys/tradesys.env
+ExecStart=/opt/tradesys/venv/bin/tradesys project -c /etc/tradesys/system.yaml --follow --interval 5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=always
+RestartSec=10
+# 78: no DSN configured, or the driver is not installed.
+RestartPreventExitStatus=78
+
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Reading a live SQLite database needs its shared-memory file; nothing else is written.
+ReadWritePaths=/var/lib/tradesys
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

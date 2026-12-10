@@ -1,0 +1,69 @@
+# tradesys - trading engine under its watchdog.
+#
+# Layout this unit assumes (see docs/deployment.md):
+#   /opt/tradesys/venv            virtual environment with the package installed
+#   /etc/tradesys/system.yaml     configuration, with system.data_dir: /var/lib/tradesys
+#   /etc/tradesys/tradesys.env    secrets (mode 0600, owner root): see .env.example
+#   /var/lib/tradesys             state, journal, logs (owner tradesys, mode 0700)
+#
+#   systemctl enable --now tradesys
+#   systemctl reload tradesys       hot-reload the risk policy and strategy tuning
+#   systemctl stop tradesys         clean stop: resting entries are cancelled, positions
+#                                   keep their protective orders at the venue
+
+[Unit]
+Description=tradesys trading engine (watchdog and engine)
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+# When the watchdog gives up it has engaged the kill switch and secured the venue.
+# systemd may bring it back a few times - the engine then starts halted - but not for ever.
+StartLimitIntervalSec=3600
+StartLimitBurst=4
+
+[Service]
+Type=exec
+User=tradesys
+Group=tradesys
+WorkingDirectory=/var/lib/tradesys
+EnvironmentFile=/etc/tradesys/tradesys.env
+ExecStart=/opt/tradesys/venv/bin/tradesys watchdog -c /etc/tradesys/system.yaml
+ExecReload=/opt/tradesys/venv/bin/tradesys reload -c /etc/tradesys/system.yaml
+
+# SIGTERM goes to the watchdog only; it stops the engine cleanly and waits for it.
+# Whatever is still alive after the timeout is killed.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+Restart=on-failure
+RestartSec=30
+# 78: the configuration or the credentials were refused.  Restarting cannot fix that.
+RestartPreventExitStatus=78
+
+UMask=0077
+LimitNOFILE=65536
+
+# The engine needs the network, its data directory, and nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradesys
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+# Keep the build context to what the image is built from.
+.venv/
+.git/
+**/__pycache__/
+**/*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+var/
+data/
+tests/
+docs/
+.env
+config/system.yaml
+config/calendar.yaml
