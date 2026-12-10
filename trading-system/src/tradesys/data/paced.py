@@ -40,16 +40,23 @@ def intrabar_path(bar: Bar, steps: int) -> list[float]:
     """Mid prices at ``steps`` evenly spaced instants from the open towards the close.
 
     The path is piecewise linear through open, both extremes and close (low first
-    in a rising bar), so every price the bar says was traded is actually quoted.
+    in a rising bar).  The extremes are placed *on* sampling instants, a third and
+    two thirds of the way through, so that with three steps or more every price the
+    bar says was traded is actually quoted: a stop at the bar's low is seen to trade
+    here exactly as it is in a backtest of the same bar.
     """
     first, second = (bar.low, bar.high) if bar.close >= bar.open else (bar.high, bar.low)
-    knots = [(0.0, bar.open), (1.0 / 3.0, first), (2.0 / 3.0, second), (1.0, bar.close)]
+    if steps < 3:
+        return [bar.open, first][: max(steps, 0)]
+    knots = [(0, bar.open), (round(steps / 3), first), (round(2 * steps / 3), second), (steps, bar.close)]
     path: list[float] = []
     for i in range(steps):
-        x = i / steps
-        for (x0, y0), (x1, y1) in pairwise(knots):
-            if x <= x1:
-                path.append(y0 + (y1 - y0) * (x - x0) / (x1 - x0))
+        for (i0, y0), (i1, y1) in pairwise(knots):
+            if i == i0:
+                path.append(y0)
+                break
+            if i < i1:
+                path.append(y0 + (y1 - y0) * (i - i0) / (i1 - i0))
                 break
     return path
 

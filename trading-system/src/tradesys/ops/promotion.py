@@ -65,15 +65,27 @@ def evaluate_gate(
         first = min(t.opened_ts for t in trades)
         last = max(t.closed_ts for t in trades)
         days = (last - first).total_seconds() / 86_400.0
-    _frac, dd_abs, _underwater = drawdown([*realized_curve(trades, 0.0)]) if trades else (0.0, 0.0, 0.0)
-    dd_pct = dd_abs / reference_equity * 100.0 if reference_equity > 0 else 0.0
+    dd_abs = 0.0
+    if trades:
+        # Anchored at the level before the first trade: a loss on the very first trade,
+        # or a losing streak from the start, is drawdown like any other.
+        _frac, dd_abs, _underwater = drawdown([(first, 0.0), *realized_curve(trades, 0.0)])
+    # Without a positive reference the percentage is undefined, and an undefined number
+    # must not pass a limit: only "no drawdown at all" does.
+    dd_pct: float | None = dd_abs / reference_equity * 100.0 if reference_equity > 0 else None
+    dd_ok = dd_pct <= gate.max_drawdown_pct if dd_pct is not None else dd_abs == 0.0
 
     # Realised against modelled slippage, weighted by how often each symbol traded.
     expected = [expected_slippage_pips.get(t.symbol, 0.0) for t in trades]
     mean_expected = sum(expected) / len(expected) if expected else 0.0
     slippage_ratio: float | None = None
+    slippage_ok = True
     if trades and mean_expected > 0.0:
         slippage_ratio = max(stats.avg_slippage_pips, 0.0) / mean_expected
+        slippage_ok = slippage_ratio <= gate.max_slippage_ratio
+    elif trades:
+        # A model that expects no slippage is only confirmed by fills that showed none.
+        slippage_ok = stats.avg_slippage_pips <= 0.0
 
     orders = sum(order_statuses.values())
     bad = sum(order_statuses.get(state, 0) for state in _BAD_ORDER_STATES)
@@ -100,15 +112,15 @@ def evaluate_gate(
         ),
         GateCheck(
             "realised drawdown (% of equity)",
-            round(dd_pct, 2),
+            None if dd_pct is None else round(dd_pct, 2),
             f"<= {gate.max_drawdown_pct:g}",
-            dd_pct <= gate.max_drawdown_pct,
+            dd_ok,
         ),
         GateCheck(
             "slippage vs. model",
             None if slippage_ratio is None else round(slippage_ratio, 2),
             f"<= {gate.max_slippage_ratio:g}",
-            slippage_ratio is None or slippage_ratio <= gate.max_slippage_ratio,
+            slippage_ok,
         ),
         GateCheck(
             "entry orders rejected or failed",

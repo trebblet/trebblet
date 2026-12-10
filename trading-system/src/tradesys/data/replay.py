@@ -25,23 +25,30 @@ def bar_file(directory: Path, symbol: str, timeframe: Timeframe) -> Path:
 
 
 def load_bars_csv(path: Path, symbol: str, timeframe: Timeframe) -> list[Bar]:
-    """Parse a bar file.  Structural problems raise; price sanity is the guard's job."""
+    """Parse a bar file.  Structural problems raise; price sanity is the guard's job.
+
+    Structural means: the file cannot be read as UTF-8 text (a byte-order mark is
+    tolerated), a column is missing, a value cannot be parsed, or the rows are not in
+    strictly increasing time order - the merge of several symbols relies on that
+    order, and a repeated or misplaced row is the mark of a broken export.
+    """
     span = timedelta(seconds=timeframe.seconds)
     bars: list[Bar] = []
     try:
-        handle = path.open(newline="", encoding="utf-8")
+        handle = path.open(newline="", encoding="utf-8-sig")
     except OSError as exc:
         raise DataIntegrityError(f"cannot read bar file {path}: {exc}") from exc
-    with handle:
-        reader = csv.DictReader(handle)
-        missing = [c for c in _HEADER[:5] if c not in (reader.fieldnames or [])]
-        if missing:
-            raise DataIntegrityError(f"{path}: missing columns {missing}")
-        for line_no, row in enumerate(reader, start=2):
-            try:
-                open_ts = parse_ts(row["timestamp"])
-                bars.append(
-                    Bar(
+    line_no = 1
+    try:
+        with handle:
+            reader = csv.DictReader(handle)
+            missing = [c for c in _HEADER[:5] if c not in (reader.fieldnames or [])]
+            if missing:
+                raise DataIntegrityError(f"{path}: missing columns {missing}")
+            for line_no, row in enumerate(reader, start=2):
+                try:
+                    open_ts = parse_ts(row["timestamp"])
+                    bar = Bar(
                         symbol=symbol,
                         timeframe=timeframe,
                         open_ts=open_ts,
@@ -53,9 +60,20 @@ def load_bars_csv(path: Path, symbol: str, timeframe: Timeframe) -> list[Bar]:
                         volume=float(row.get("volume") or 0.0),
                         is_closed=True,
                     )
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise DataIntegrityError(f"{path}:{line_no}: {exc}") from exc
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise DataIntegrityError(f"{path}:{line_no}: {exc}") from exc
+                if bars and bar.open_ts <= bars[-1].open_ts:
+                    raise DataIntegrityError(
+                        f"{path}:{line_no}: rows must be in increasing time order "
+                        f"({iso(bar.open_ts)} follows {iso(bars[-1].open_ts)})"
+                    )
+                bars.append(bar)
+    except UnicodeDecodeError as exc:
+        raise DataIntegrityError(
+            f"{path}: not UTF-8 text near line {line_no} ({exc.reason}); save the file as CSV in UTF-8"
+        ) from exc
+    except csv.Error as exc:
+        raise DataIntegrityError(f"{path}:{line_no}: {exc}") from exc
     return bars
 
 

@@ -61,6 +61,63 @@ class EmergencyReport:
         return ", ".join(parts)
 
 
+def _note(report: EmergencyReport, error: str) -> None:
+    if error not in report.errors:
+        report.errors.append(error)
+
+
+async def _cancel_own_orders(
+    adapter: BrokerAdapter, prefix: str, report: EmergencyReport, *, entries_only: bool
+) -> None:
+    """Cancel this system's resting orders one by one.
+
+    An order that cannot be cancelled is reported and the others are still cancelled:
+    one stuck order must not leave the rest of the account unsecured.
+    """
+    for order in await adapter.open_orders():
+        cid = order.client_order_id
+        if cid is None or not is_own_order_id(prefix, cid):
+            continue
+        if entries_only and role_of_order_id(cid) is not OrderRole.ENTRY:
+            continue
+        try:
+            done = await adapter.cancel_order(cid, order.broker_order_id)
+        except BrokerError as exc:
+            _note(report, f"cancel {cid}: {type(exc).__name__}: {exc}")
+            continue
+        if done and cid not in report.cancelled:
+            report.cancelled.append(cid)
+
+
+async def _close_positions(
+    adapter: BrokerAdapter, prefix: str, clock: Clock, report: EmergencyReport, attempt: int
+) -> None:
+    """Close every open position with a reduce-only market order, each on its own."""
+    for position in await adapter.positions():
+        request = OrderRequest(
+            client_order_id=order_id(
+                prefix,
+                OrderRole.FLATTEN,
+                f"emergency:{position.symbol}:{iso(clock.now())}:{attempt}",
+            ),
+            symbol=position.symbol,
+            side=Side.SELL if position.qty > 0 else Side.BUY,
+            qty=abs(position.qty),
+            order_type=OrderType.MARKET,
+            tif=TimeInForce.FOK,
+            reduce_only=True,
+            tag="emergency",
+        )
+        try:
+            result = await adapter.submit_order(request)
+        except BrokerError as exc:
+            # Includes "outcome unknown": the next pass re-reads the position first.
+            _note(report, f"{position.symbol}: {type(exc).__name__}: {exc}")
+            continue
+        if (result.state is BrokerOrderState.FILLED or result.fills) and position.symbol not in report.closed:
+            report.closed.append(position.symbol)
+
+
 async def secure_venue(
     adapter: BrokerAdapter,
     prefix: str,
@@ -71,58 +128,33 @@ async def secure_venue(
     attempts: int = 3,
     sleep: Sleep = asyncio.sleep,
 ) -> EmergencyReport:
-    """Cancel our entry orders and optionally close everything on one venue account."""
+    """Cancel our entry orders and optionally close everything on one venue account.
+
+    Every step stands alone.  A venue error in one of them is reported, and the steps
+    after it still run: failing to cancel an order is no reason to leave a position open.
+    """
     report = EmergencyReport(book, adapter.name)
     for attempt in range(attempts):
         report.errors = []
         try:
-            for order in await adapter.open_orders():
-                cid = order.client_order_id
-                if cid is None or not is_own_order_id(prefix, cid):
-                    continue
-                if role_of_order_id(cid) is OrderRole.ENTRY and await adapter.cancel_order(
-                    cid, order.broker_order_id
-                ):
-                    report.cancelled.append(cid)
-            if flatten:
-                for position in await adapter.positions():
-                    request = OrderRequest(
-                        client_order_id=order_id(
-                            prefix,
-                            OrderRole.FLATTEN,
-                            f"emergency:{position.symbol}:{iso(clock.now())}:{attempt}",
-                        ),
-                        symbol=position.symbol,
-                        side=Side.SELL if position.qty > 0 else Side.BUY,
-                        qty=abs(position.qty),
-                        order_type=OrderType.MARKET,
-                        tif=TimeInForce.FOK,
-                        reduce_only=True,
-                        tag="emergency",
-                    )
-                    try:
-                        result = await adapter.submit_order(request)
-                    except BrokerError as exc:
-                        # Includes "outcome unknown": the next pass re-reads the position first.
-                        report.errors.append(f"{position.symbol}: {type(exc).__name__}: {exc}")
-                        continue
-                    if result.state is BrokerOrderState.FILLED or result.fills:
-                        report.closed.append(position.symbol)
+            await _cancel_own_orders(adapter, prefix, report, entries_only=True)
+        except BrokerError as exc:
+            _note(report, f"resting orders: {type(exc).__name__}: {exc}")
+        if flatten:
+            try:
+                await _close_positions(adapter, prefix, clock, report, attempt)
                 remaining = await adapter.positions()
+            except BrokerError as exc:
+                _note(report, f"positions: {type(exc).__name__}: {exc}")
+            else:
                 if remaining:
-                    report.errors.append("still open: " + ", ".join(f"{p.symbol} {p.qty}" for p in remaining))
+                    _note(report, "still open: " + ", ".join(f"{p.symbol} {p.qty}" for p in remaining))
                 else:
                     # Flat: the protective orders guard nothing now and must not linger.
-                    for order in await adapter.open_orders():
-                        cid = order.client_order_id
-                        if (
-                            cid is not None
-                            and is_own_order_id(prefix, cid)
-                            and await adapter.cancel_order(cid, order.broker_order_id)
-                        ):
-                            report.cancelled.append(cid)
-        except BrokerError as exc:
-            report.errors.append(f"{type(exc).__name__}: {exc}")
+                    try:
+                        await _cancel_own_orders(adapter, prefix, report, entries_only=False)
+                    except BrokerError as exc:
+                        _note(report, f"resting orders: {type(exc).__name__}: {exc}")
         if report.ok:
             break
         if attempt + 1 < attempts:

@@ -65,11 +65,27 @@ class ProcessLock:
         self.release()
 
 
-def write_atomic(path: Path, text: str) -> None:
-    """Replace ``path`` in one step so a reader never sees a half-written file."""
+def write_atomic(path: Path, text: str, *, durable: bool = False) -> None:
+    """Replace ``path`` in one step so a reader never sees a half-written file.
+
+    ``durable`` also forces the content and the rename to disk, for a file that has to
+    survive a power loss (the kill file).  A heartbeat is rewritten every second and
+    does not need it.
+    """
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        if durable:
+            handle.flush()
+            os.fsync(handle.fileno())
     os.replace(tmp, path)
+    if durable:
+        with contextlib.suppress(OSError):  # not every file system lets a directory be synced
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
 
 
 def write_heartbeat(path: Path, payload: Mapping[str, Any]) -> None:
@@ -90,21 +106,30 @@ def read_kill_file(path: Path) -> tuple[bool, str] | None:
 
     The first word ``FLATTEN`` (any case) asks for positions to be closed as well;
     the rest of the file is the reason.  An empty file means: halt, keep positions.
+    Words are separated by any white space, line breaks included: the file may have
+    been written by hand.  The reason comes back as one line.
     """
     try:
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        words = path.read_text(encoding="utf-8", errors="replace").split()
     except FileNotFoundError:
         return None
     except OSError:
         # The file exists but cannot be read: err on the side of stopping.
         return False, "kill file present (unreadable)"
-    first, _, rest = text.partition(" ")
-    keyword = first.strip().upper()
-    flatten = keyword == "FLATTEN"
-    reason = (rest if keyword in ("FLATTEN", "HALT") else text).strip() or "kill file present"
-    return flatten, reason
+    keyword = words[0].upper() if words else ""
+    if keyword in ("FLATTEN", "HALT"):
+        words = words[1:]
+    return keyword == "FLATTEN", " ".join(words) or "kill file present"
 
 
 def write_kill_file(path: Path, reason: str, *, flatten: bool) -> None:
+    """Engage the persistent kill switch.
+
+    A kill file that already asks for positions to be closed keeps asking for it: a
+    later, milder request must not withdraw a flatten that may not have happened yet.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(path, f"{'FLATTEN' if flatten else 'HALT'} {reason}".strip() + "\n")
+    existing = read_kill_file(path)
+    if existing is not None and existing[0]:
+        flatten = True
+    write_atomic(path, f"{'FLATTEN' if flatten else 'HALT'} {reason}".strip() + "\n", durable=True)

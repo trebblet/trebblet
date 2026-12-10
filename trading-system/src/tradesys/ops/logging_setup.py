@@ -47,9 +47,13 @@ def log_context(**fields: Any) -> Iterator[None]:
 
 
 def _safe(value: Any) -> Any:
+    """A log field as JSON, or failing that as text: a value that cannot be converted (an
+    unknown type, a datetime without a time zone) must never cost the record it belongs to."""
     try:
         return to_jsonable(value)
-    except TypeError:
+    except (TypeError, ValueError):
+        if isinstance(value, datetime):
+            return value.isoformat()  # as written: no zone is shown because none is known
         return repr(value)
 
 

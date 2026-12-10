@@ -15,6 +15,12 @@ back-off; start-up restores state from the store and reconciles with the venue
 before trading resumes.  When restarts keep failing the watchdog stops trying,
 engages the persistent kill switch and secures the venue itself (cancel resting
 entries, optionally flatten) - and says so loudly.
+
+Only an engine that ends *by itself* with status 0 counts as a clean stop.  An
+engine the watchdog had to terminate is restarted whatever status it leaves, and
+a stop request that finds no cleanly stopped engine (it had crashed, could not
+be started, or had to be killed) secures a real venue before the watchdog exits:
+the engine's own shutdown, which cancels resting entries, never ran.
 """
 
 from __future__ import annotations
@@ -79,6 +85,7 @@ class Watchdog:
         self._wall = wall or SystemClock()
         self._emergency = emergency
         self._stopping = False
+        self._stop_requested = asyncio.Event()
         self._disk_low = False
         self.restarts: deque[float] = deque()
         self.spawned = 0
@@ -99,6 +106,23 @@ class Watchdog:
     def stop(self) -> None:
         """Ask the watchdog (and its engine) to stop cleanly."""
         self._stopping = True
+        self._stop_requested.set()
+
+    async def _pause(self, seconds: float) -> bool:
+        """Wait ``seconds``, but not past a stop request.  True when a stop was requested."""
+        if self._stopping:
+            return True
+        waiting = [
+            asyncio.ensure_future(asyncio.sleep(seconds)),
+            asyncio.ensure_future(self._stop_requested.wait()),
+        ]
+        try:
+            await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in waiting:
+                task.cancel()
+            await asyncio.gather(*waiting, return_exceptions=True)
+        return self._stopping
 
     async def _terminate(self, child: asyncio.subprocess.Process) -> None:
         if child.returncode is not None:
@@ -173,24 +197,30 @@ class Watchdog:
     # supervision
     # ------------------------------------------------------------------
 
-    async def _supervise(self, child: asyncio.subprocess.Process) -> str:
-        """Watch one engine process until it ends.  Returns why it ended."""
+    async def _supervise(self, child: asyncio.subprocess.Process) -> tuple[str, bool]:
+        """Watch one engine process until it ends.
+
+        Returns why it ended, and whether it ended by itself: only then does its exit
+        status say what the engine decided.  An engine this watchdog terminated for
+        being unhealthy may well shut down cleanly with status 0, and still has to be
+        restarted.
+        """
         started = self._wall.monotonic()
         while True:
             try:
                 await asyncio.wait_for(child.wait(), timeout=self.cfg.check_interval_s)
-                return f"exited with status {child.returncode}"
+                return f"exited with status {child.returncode}", True
             except TimeoutError:
                 pass
             if self._stopping:
                 await self._terminate(child)
-                return "stopped by operator"
+                return "stopped by operator", False
             await self._check_disk()
             problem = self.check(child.pid, self._wall.monotonic() - started)
             if problem is not None:
                 await self._alert(Severity.ERROR, "ENGINE_UNHEALTHY", f"restarting the engine: {problem}")
                 await self._terminate(child)
-                return problem
+                return problem, False
 
     async def run(self, *, install_signals: bool = True) -> int:
         loop = asyncio.get_running_loop()
@@ -201,25 +231,35 @@ class Watchdog:
         backoff = self.cfg.restart_backoff_s
         locked_since: float | None = None
         while True:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            child = await asyncio.create_subprocess_exec(*self._command)
-            self.spawned += 1
-            log.info("engine started (pid %d)", child.pid)
             began = self._wall.monotonic()
-            why = await self._supervise(child)
-            code = child.returncode
+            child: asyncio.subprocess.Process | None = None
+            try:
+                self.data_dir.mkdir(parents=True, exist_ok=True)
+                child = await asyncio.create_subprocess_exec(*self._command)
+            except OSError as exc:
+                # A start that fails is a failed restart: retried within the same budget,
+                # and ending, like every other failure, in the emergency procedure.
+                why, by_itself = f"could not be started ({type(exc).__name__}: {exc})", False
+                log.error("engine %s", why)
+            else:
+                self.spawned += 1
+                log.info("engine started (pid %d)", child.pid)
+                why, by_itself = await self._supervise(child)
+            code = child.returncode if child is not None else None
             now = self._wall.monotonic()
-            if self._stopping or code == EXIT_OK:
+            if code == EXIT_OK and (by_itself or self._stopping):
                 log.info("engine %s; watchdog exiting", why)
                 return EXIT_OK
-            if code == EXIT_CONFIG:
+            if self._stopping:
+                return await self._stopped_without_clean_shutdown(why)
+            if by_itself and code == EXIT_CONFIG:
                 await self._alert(
                     Severity.CRITICAL,
                     "ENGINE_REFUSED_TO_START",
                     "the engine rejected its configuration or credentials; not restarting (see its log)",
                 )
                 return EXIT_CONFIG
-            if code == EXIT_LOCKED:
+            if by_itself and code == EXIT_LOCKED:
                 # Another engine still owns the data directory (it may be shutting down).
                 locked_since = locked_since if locked_since is not None else now
                 if now - locked_since > self.cfg.startup_grace_s:
@@ -229,7 +269,9 @@ class Watchdog:
                         "another engine process holds the data directory; this watchdog cannot supervise it",
                     )
                     return EXIT_LOCKED
-                await asyncio.sleep(max(self.cfg.restart_backoff_s, 1.0))
+                if await self._pause(max(self.cfg.restart_backoff_s, 1.0)):
+                    log.info("stop requested while another engine holds the data directory; watchdog exiting")
+                    return EXIT_OK  # that engine is not ours to stop or to secure
                 continue
             locked_since = None
             if now - began > self.cfg.restart_window_s:
@@ -244,8 +286,56 @@ class Watchdog:
                 "ENGINE_RESTART",
                 f"engine {why}; restart {len(self.restarts)}/{self.cfg.max_restarts} in {backoff:.0f}s",
             )
-            await asyncio.sleep(backoff)
+            if await self._pause(backoff):
+                return await self._stopped_without_clean_shutdown(why)
             backoff = min(max(backoff, 0.5) * 2.0, max(self.cfg.restart_backoff_max_s, backoff))
+
+    def _has_real_venue(self) -> bool:
+        for mode in self.config.active_modes():
+            book = self.config.books.get(mode)
+            if book is not None and book.venue.type != "paper":
+                return True
+        return False
+
+    async def _secure(self, reason: str, *, flatten: bool) -> bool:
+        """Run the emergency procedure and report it.  True when the venue is secured."""
+        try:
+            reports = await self._emergency(self.config, flatten=flatten, reason=reason, env=self._env)
+        except Exception as exc:
+            await self._alert(
+                Severity.CRITICAL,
+                "EMERGENCY_FAILED",
+                f"could not secure the venue: {type(exc).__name__}: {exc}. MANUAL ACTION REQUIRED.",
+            )
+            return False
+        clean = all(report.ok for report in reports)
+        summary = "; ".join(report.text() for report in reports) or "no real venue is configured"
+        await self._alert(
+            Severity.CRITICAL,
+            "EMERGENCY_DONE" if clean else "EMERGENCY_INCOMPLETE",
+            summary + ("" if clean else " - MANUAL ACTION REQUIRED"),
+        )
+        return clean
+
+    async def _stopped_without_clean_shutdown(self, why: str) -> int:
+        """A stop request, and no engine that shut down cleanly to honour it.
+
+        The engine's own shutdown cancels its resting entry orders.  It did not run, so
+        on a real venue those orders may still be resting with nobody to protect what
+        they open.  Positions are left alone: they have their stops at the venue.
+        """
+        if not self._has_real_venue():
+            log.info("stop requested (engine %s); watchdog exiting", why)
+            return EXIT_OK
+        await self._alert(
+            Severity.ERROR,
+            "STOPPED_WITHOUT_ENGINE",
+            f"stop requested while no engine could shut down cleanly (engine {why}). "
+            "Engaging the kill switch and cancelling resting entries at the venue; "
+            "the next start will be halted until it is resumed.",
+        )
+        secured = await self._secure(f"watchdog: stopped while the engine was down ({why})", flatten=False)
+        return EXIT_OK if secured else EXIT_FAULT
 
     async def _give_up(self, why: str) -> int:
         flatten = self.cfg.flatten_on_recovery_failure
@@ -255,25 +345,5 @@ class Watchdog:
             f"the engine failed {len(self.restarts)} times within {self.cfg.restart_window_s:.0f}s (last: {why}). "
             f"Engaging the kill switch and {'flattening' if flatten else 'cancelling resting entries at'} the venue.",
         )
-        try:
-            reports = await self._emergency(
-                self.config,
-                flatten=flatten,
-                reason=f"watchdog: recovery failed ({why})",
-                env=self._env,
-            )
-        except Exception as exc:
-            await self._alert(
-                Severity.CRITICAL,
-                "EMERGENCY_FAILED",
-                f"could not secure the venue: {type(exc).__name__}: {exc}. MANUAL ACTION REQUIRED.",
-            )
-            return EXIT_FAULT
-        clean = all(report.ok for report in reports)
-        summary = "; ".join(report.text() for report in reports) or "no real venue is configured"
-        await self._alert(
-            Severity.CRITICAL,
-            "EMERGENCY_DONE" if clean else "EMERGENCY_INCOMPLETE",
-            summary + ("" if clean else " - MANUAL ACTION REQUIRED"),
-        )
+        await self._secure(f"watchdog: recovery failed ({why})", flatten=flatten)
         return EXIT_FAULT

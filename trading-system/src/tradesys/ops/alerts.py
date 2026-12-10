@@ -2,8 +2,13 @@
 
 The trading path only ever calls :meth:`Notifier.notify`, which is synchronous,
 never blocks and never raises: an unreachable chat server must not be able to
-delay an order or crash the engine.  Delivery happens on a background task with
+delay an order or crash the engine.  Delivery happens in the background with
 de-duplication, a global rate limit and per-sink severity floors.
+
+Every sink has its own queue and its own delivery task.  A chat server that
+accepts a connection and never answers therefore delays nobody but itself: the
+page that goes out by another channel is not held back, during normal running
+or in the last seconds of a shutdown.
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ import contextlib
 import logging
 import os
 import smtplib
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -120,11 +126,18 @@ class _HttpSink:
         self._session: aiohttp.ClientSession | None = None
 
     async def _post(
-        self, url: str, payload: Mapping[str, Any], headers: Mapping[str, str] | None = None
+        self,
+        url: str,
+        payload: Mapping[str, Any],
+        headers: Mapping[str, str] | None = None,
+        *,
+        timeout_s: float | None = None,
     ) -> Any:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(timeout=self._timeout)
-        async with self._session.post(url, json=payload, headers=headers) as response:
+        # A request that the server is asked to hold open needs a longer limit than the rest.
+        limit = self._timeout if timeout_s is None else aiohttp.ClientTimeout(total=timeout_s)
+        async with self._session.post(url, json=payload, headers=headers, timeout=limit) as response:
             if response.status >= 300:
                 body = (await response.text())[:200]
                 raise RuntimeError(f"HTTP {response.status}: {body}")
@@ -144,18 +157,31 @@ CommandHandler = Callable[[str, list[str]], Awaitable[str]]
 class TelegramSink(_HttpSink):
     name = "telegram"
 
+    #: A command older than this was sent while nobody was listening (the engine was down
+    #: or restarting).  It was a decision about a situation that has since passed.
+    MAX_COMMAND_AGE_S = 120.0
+    #: The exceptions: commands that only ever reduce what the system may do are honoured
+    #: late, exactly as a kill file written while the engine was down is.
+    SAFE_WHEN_LATE = frozenset({"kill", "halt"})
+
     def __init__(
         self,
         token: str,
         chat_id: str,
         min_severity: Severity = Severity.INFO,
         base_url: str = "https://api.telegram.org",
+        *,
+        now: Callable[[], float] = time.time,
     ) -> None:
         super().__init__()
         self._base = f"{base_url}/bot{token}"
         self._chat_id = str(chat_id)
         self.min_severity = min_severity
         self._offset = 0
+        self._now = now
+        #: Our own bot name, once the service has told us: in a group with several bots a
+        #: command can be addressed to one of them (``/status@other_bot``).
+        self._username: str | None = None
 
     async def send(self, alert: Alert) -> None:
         await self._say(alert.text())
@@ -170,30 +196,73 @@ class TelegramSink(_HttpSink):
         """Fetch pending updates once and run the commands found.  Returns how many ran.
 
         Only messages from the configured chat are honoured; everything else is
-        dropped silently, so knowing the bot's name gives nobody control.
+        dropped silently, so knowing the bot's name gives nobody control.  Everybody
+        *in* that chat can command the system: make it a private chat with the bot, or
+        a group of operators only.
+
+        A command that waited longer than :attr:`MAX_COMMAND_AGE_S` is not run, unless
+        it can only reduce what the system does (``/kill``, ``/halt``): a ``/resume``
+        or ``/flatten`` typed while the engine was down must not fire when it comes
+        back.  The chat is told what was ignored.
         """
-        reply = await self._post(f"{self._base}/getUpdates", {"offset": self._offset, "timeout": wait_s})
+        reply = await self._post(
+            f"{self._base}/getUpdates",
+            {"offset": self._offset, "timeout": wait_s},
+            timeout_s=wait_s + 10.0,  # the service holds an idle poll for wait_s before it answers
+        )
         ran = 0
+        ignored: list[str] = []
         for update in (reply or {}).get("result", []):
             self._offset = max(self._offset, int(update.get("update_id", 0)) + 1)
             message = update.get("message") or {}
             text = str(message.get("text") or "").strip()
             if str((message.get("chat") or {}).get("id")) != self._chat_id or not text.startswith("/"):
                 continue
-            command, *args = text[1:].split()
+            words = text[1:].split()
+            if not words:
+                continue  # a lone "/" is not a command
+            name, _, addressee = words[0].partition("@")
+            if addressee and self._username and addressee.lower() != self._username:
+                continue  # meant for another bot in the same chat
+            command, args = name.lower(), words[1:]
+            sent_at = message.get("date")
+            if (
+                isinstance(sent_at, int | float)
+                and not isinstance(sent_at, bool)
+                and self._now() - sent_at > self.MAX_COMMAND_AGE_S
+                and command not in self.SAFE_WHEN_LATE
+            ):
+                ignored.append(f"/{command}")
+                continue
             try:
-                answer = await handler(command.split("@")[0].lower(), args)
+                answer = await handler(command, args)
             except Exception as exc:  # the command channel must survive a bad command
                 answer = f"command failed: {exc}"
             ran += 1
             with contextlib.suppress(Exception):
                 await self._say(answer)
+        if ignored:
+            with contextlib.suppress(Exception):
+                await self._say(
+                    f"ignored {', '.join(ignored)}: sent more than {self.MAX_COMMAND_AGE_S:.0f}s ago, "
+                    "while nobody was listening. Send it again if it is still wanted."
+                )
         return ran
 
+    async def identify(self) -> None:
+        """Ask the service for our own bot name, so that commands for other bots can be told apart."""
+        reply = await self._post(f"{self._base}/getMe", {})
+        name = ((reply or {}).get("result") or {}).get("username")
+        if isinstance(name, str) and name:
+            self._username = name.lower()
+
     async def listen(self, handler: CommandHandler) -> None:
-        """Poll for operator commands until cancelled."""
+        """Poll for commands until cancelled; a failed poll is retried after a pause."""
         while True:
             try:
+                if self._username is None:
+                    with contextlib.suppress(Exception):  # not knowing it only makes us less picky
+                        await self.identify()
                 await self.poll_commands(handler)
             except asyncio.CancelledError:
                 raise
@@ -308,20 +377,45 @@ def build_sinks(cfg: AlertsConfig, env: Mapping[str, str] | None = None) -> list
 # ---------------------------------------------------------------------------
 
 
+@dataclass(slots=True)
+class _Queued:
+    """One accepted alert on its way to the sinks."""
+
+    alert: Alert
+    #: Set once any sink has taken it, so that ``sent`` counts alerts, not deliveries.
+    delivered: bool = False
+
+
+class _Lane:
+    """One sink with its own queue: a slow or dead sink delays nobody but itself."""
+
+    __slots__ = ("busy", "queue", "sink", "wake")
+
+    def __init__(self, sink: AlertSink) -> None:
+        self.sink = sink
+        self.queue: deque[_Queued] = deque()
+        self.wake = asyncio.Event()
+        #: Serialises the background worker and an explicit flush, keeping the sink's order.
+        self.busy = asyncio.Lock()
+
+
 class AlertDispatcher:
     """Queueing notifier with de-duplication, rate limiting and background delivery."""
 
     def __init__(self, cfg: AlertsConfig, sinks: list[AlertSink], clock: Clock) -> None:
         self._cfg = cfg
         self._sinks = sinks
+        self._lanes = [_Lane(sink) for sink in sinks]
         self._clock = clock
-        self._queue: deque[Alert] = deque()
-        self._wake = asyncio.Event()
         self._recent: dict[tuple[str, str], float] = {}
         self._window: deque[float] = deque()
+        #: Alerts at least one sink accepted.
         self.sent = 0
+        #: Repeats collapsed by de-duplication.
         self.suppressed = 0
+        #: Alerts lost to the rate limit or to a full queue (counted once per alert).
         self.dropped = 0
+        #: Per sink: alerts it did not accept after every retry.
         self.failures: dict[str, int] = {}
 
     @property
@@ -351,49 +445,81 @@ class AlertDispatcher:
         if not critical and len(self._window) >= self._cfg.max_per_minute:
             self.dropped += 1  # critical alerts are exempt from the rate limit
             return
-        if len(self._queue) >= self._cfg.queue_size:
-            if not critical:
-                self.dropped += 1
-                return
-            self._queue.popleft()
+        lanes = [lane for lane in self._lanes if alert.severity >= lane.sink.min_severity]
+        if not lanes:
+            return  # nobody asked for alerts of this severity
+        item = _Queued(alert)
+        accepted = lost = False
+        for lane in lanes:
+            if len(lane.queue) >= self._cfg.queue_size:
+                if not critical:
+                    lost = True
+                    continue
+                # A critical alert always gets in.  What makes room for it is the oldest
+                # alert that is not itself critical, if there is one.
+                victim = next((q for q in lane.queue if q.alert.severity < Severity.CRITICAL), lane.queue[0])
+                lane.queue.remove(victim)
+                lost = True
+            lane.queue.append(item)
+            lane.wake.set()
+            accepted = True
+        if lost:
             self.dropped += 1
+        if not accepted:
+            return  # not remembered: its next occurrence must get its chance
         self._recent[key] = now
         if len(self._recent) > 4 * self._cfg.queue_size:
             cutoff = now - self._cfg.dedup_window_s
             self._recent = {k: t for k, t in self._recent.items() if t >= cutoff}
         self._window.append(now)
-        self._queue.append(alert)
-        self._wake.set()
 
-    async def _deliver(self, alert: Alert) -> None:
-        for sink in self._sinks:
-            if alert.severity < sink.min_severity:
+    async def _send(self, lane: _Lane, item: _Queued) -> None:
+        sink, alert = lane.sink, item.alert
+        for attempt in range(3):
+            try:
+                await sink.send(alert)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempt == 2:
+                    self.failures[sink.name] = self.failures.get(sink.name, 0) + 1
+                    log.error("alert sink %s failed: %s (alert %s)", sink.name, exc, alert.code)
+                else:
+                    await asyncio.sleep(0.5 * (attempt + 1))
                 continue
-            for attempt in range(3):
+            if not item.delivered:
+                item.delivered = True
+                self.sent += 1
+            return
+
+    async def _drain(self, lane: _Lane) -> None:
+        async with lane.busy:
+            while lane.queue:
+                item = lane.queue.popleft()
                 try:
-                    await sink.send(alert)
-                    break
+                    await self._send(lane, item)
                 except asyncio.CancelledError:
+                    # Interrupted in mid-delivery (a shutdown, a flush that ran out of time):
+                    # it goes back to the front, so that a later flush still tries it.
+                    lane.queue.appendleft(item)
                     raise
-                except Exception as exc:
-                    if attempt == 2:
-                        self.failures[sink.name] = self.failures.get(sink.name, 0) + 1
-                        log.error("alert sink %s failed: %s (alert %s)", sink.name, exc, alert.code)
-                    else:
-                        await asyncio.sleep(0.5 * (attempt + 1))
-        self.sent += 1
+
+    async def _serve(self, lane: _Lane) -> None:
+        while True:
+            await lane.wake.wait()
+            lane.wake.clear()
+            await self._drain(lane)
 
     async def flush(self) -> None:
-        """Deliver everything queued right now."""
-        while self._queue:
-            await self._deliver(self._queue.popleft())
+        """Deliver everything queued right now, every sink at its own pace."""
+        if self._lanes:
+            await asyncio.gather(*(self._drain(lane) for lane in self._lanes))
 
     async def run(self) -> None:
-        """Delivery loop; cancel it to stop."""
-        while True:
-            await self._wake.wait()
-            self._wake.clear()
-            await self.flush()
+        """Delivery loop: one worker per sink.  Cancel it to stop."""
+        if not self._lanes:
+            await asyncio.Event().wait()
+        await asyncio.gather(*(self._serve(lane) for lane in self._lanes))
 
     async def close(self) -> None:
         with contextlib.suppress(Exception):
