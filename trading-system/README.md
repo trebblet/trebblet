@@ -148,8 +148,8 @@ details are in sections 2C and 5 of [docs/deployment.md](docs/deployment.md).
 
 All of this ran in one Linux container (x86-64):
 
-- **Tests:** 2,260 passed and 1 skipped with a PostgreSQL 16 server available
-  (`TRADESYS_TEST_POSTGRES_DSN` set); 2,251 passed and 10 skipped without one. The one test
+- **Tests:** 2,261 passed and 1 skipped with a PostgreSQL 16 server available
+  (`TRADESYS_TEST_POSTGRES_DSN` set); 2,252 passed and 10 skipped without one. The one test
   skipped in both runs needs an IPv6 loopback, which the container did not have. The suite
   takes about two minutes and includes real watchdog and engine processes driven through the
   command line. That is on Python 3.13; it also passed on 3.11, 3.12 and 3.14.
@@ -194,8 +194,10 @@ All of this ran in one Linux container (x86-64):
 - **macOS.** Nothing has run on a Mac. The Mac kit's contents are checked when it is built, and
   its installer and launcher are the ones tested on Linux; what is particular to a Mac rests on
   Apple's published behaviour and not on a run: unpacking the kit's Python so that macOS does
-  not refuse it as an unchecked download, and `caffeinate` behind `./ts start --awake`. The
-  first `sh install.sh` on a Mac is therefore a test, and its self-check is what tells.
+  not refuse it as an unchecked download, reading a whole command line from its `ps`, and
+  `caffeinate` behind `./ts start --awake`. The first `sh install.sh` on a Mac is therefore a
+  test, and its self-check is what tells. On macOS `fsync` does not wait for the drive, so a
+  power failure there can cost the last records (deployment guide, section 12).
 - **Windows.** WSL 2 and Docker Desktop are Linux underneath, but neither was tried.
 
 Known limitations are listed in [docs/architecture.md](docs/architecture.md) and at the end of

@@ -607,7 +607,7 @@ def start_here(
         sleep = """\
  - While the Mac sleeps, tradesys does nothing. It carries on when the Mac wakes up.
    ./ts start --awake  keeps the Mac from going to sleep by itself while it runs.
- - After the Mac was restarted, start it again with  ./ts start"""
+ - After the Mac was restarted, or you logged out of it, start it again with  ./ts start"""
         untested = f"""\
  - This package was built and tested on {built_on}. It has NOT been run on a Mac.
    The self-check at the end of the installation is the test on yours: if it does not

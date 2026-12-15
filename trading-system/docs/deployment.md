@@ -153,7 +153,8 @@ Docker added:
 Where sections 5 to 11 write `ts COMMAND -c /etc/tradesys/system.yaml`, here it is
 `./ts COMMAND`. Nothing restarts tradesys after the computer itself was restarted: run
 `./ts start` again (the kill switch and all halts are still in force then, as after any
-restart).
+restart). Logging out can end it as well, and on a Mac that is to be expected; `./ts start`
+on an installation that is still running says so and changes nothing.
 
 With the example configuration the system makes no connection to anything: the feed is the
 built-in generator (`data.feed.type: synthetic`, or `replay` for bar files of your own), every
@@ -698,12 +699,14 @@ Not verified, and to be treated accordingly:
   and in Python is built for that chip, carries a code signature and needs no macOS newer than
   11. `install.sh` and `./ts` are the files exercised on Linux, there also with what a Mac
   has in place of the Linux tools: bash 3.2.57 in POSIX mode as `sh`, bsdtar as `tar`, a
-  temporary folder behind a symbolic link and 256 open files. Three things are particular to
+  temporary folder behind a symbolic link and 256 open files. Four things are particular to
   a Mac and rest on Apple's published behaviour and source, not on a run: that the `tar` of
   macOS takes the quarantine mark from the archive file it is given, and from nothing when it
-  reads a pipe; that the monotonic clock stands still during sleep, as on Linux; and
-  `caffeinate -i -w` behind `./ts start --awake`. The self-check at the end of `install.sh` is
-  what tells on the Mac itself.
+  reads a pipe; that its `ps` cuts a command line at the width of the terminal window unless
+  `-ww` asks for all of it (the launcher asks, and is tested against a `ps` that cuts); that
+  the monotonic clock stands still during sleep, as on Linux; and `caffeinate -i -w` behind
+  `./ts start --awake`. The self-check at the end of `install.sh` is what tells on the Mac
+  itself.
 - **Windows.** WSL 2 and Docker Desktop are Linux underneath, but neither was tried; the
   refusal on Windows itself is tested by taking the lock module away, not on Windows.
 
@@ -715,6 +718,14 @@ Limitations to keep in mind while operating:
   The engine does not use the venue's attach-on-fill stop. During that window the position is
   covered by the reconciliation loop and the `unprotected` halt, not by an order at the venue.
   Measure the window on the practice account, and prefer market entries if it matters to you.
+- **A power failure on a Mac.** The engine makes its records durable with `fsync`: the journal
+  as `persistence.fsync` says, the state store at every commit. On Linux that includes the
+  drive's own cache. On macOS it does not: there `fsync` hands the data to the drive and
+  returns, and only `F_FULLFSYNC`, which the engine does not use, waits for the drive. After a
+  power failure or a forced power-off on a Mac the last records can be missing although they
+  were flushed. A crash of the engine alone loses nothing on either system. At the next start a
+  torn last journal record is set aside, the hash chain shows where the journal ends, and the
+  engine reconciles against the venue. Real orders belong on Linux.
 - **Deposits and withdrawals** are recognised and move the breakers' reference levels by the
   same amount, so a transfer is neither a loss nor a gain. Check `ACCOUNT_TRANSFER` alerts
   against what you actually moved.

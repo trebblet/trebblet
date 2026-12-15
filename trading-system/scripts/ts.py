@@ -248,8 +248,11 @@ def process_command(pid: int) -> str | None:
     except (OSError, OverflowError):
         return None
     try:
+        # -ww: the whole command line.  Without it the ps of macOS cuts the line at the width
+        # of the terminal window (79 columns without one), and the name looked for can be
+        # past the cut.
         listed = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "stat=", "-o", "command="],
+            ["ps", "-ww", "-p", str(pid), "-o", "stat=", "-o", "command="],
             capture_output=True,
             text=True,
             timeout=10,

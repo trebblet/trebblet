@@ -272,6 +272,43 @@ def test_a_pid_that_is_not_tradesys_does_not_count_as_running(ts: Any, tmp_path:
     assert ts.engine_pid(tmp_path) is None  # no heartbeat at all
 
 
+@posix_only
+def test_a_command_line_is_read_whole_where_ps_cuts_it_at_the_width_of_the_window(
+    ts: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ps of macOS cuts a line at the width of the terminal window, and at 79 columns
+    without one, unless ``-ww`` asks for all of it.  Cut, a long folder name would push the
+    word that tells tradesys from other programs out of sight, and a running tradesys would
+    count as stopped."""
+    real = shutil.which("ps")
+    if real is None:
+        pytest.skip("no ps on this machine")
+    tools = tmp_path / "like a mac"
+    stub(
+        tools,
+        "ps",
+        f"""for arg in "$@"; do
+    if [ "$arg" = -ww ]; then exec '{real}' "$@"; fi
+done
+'{real}' "$@" | cut -c1-79
+""",
+    )
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    program = "import time; time.sleep(120)"
+    sleeper = subprocess.Popen([sys.executable, "-c", program, "x" * 120, "tradesys", "the-end"])
+    try:
+        cut = subprocess.run(
+            ["ps", "-p", str(sleeper.pid), "-o", "command="], capture_output=True, text=True, check=True
+        ).stdout
+        assert cut.strip() and "the-end" not in cut  # what the launcher would see without -ww
+        command = ts.process_command(sleeper.pid)
+        assert command is not None and command.endswith(" tradesys the-end")
+        assert ts.is_tradesys(sleeper.pid)
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
 def stop_leftovers(home: Path) -> None:
     """Whatever a failed test left running from ``home`` must not outlive it."""
     for pid_file in home.rglob("watchdog.pid"):
