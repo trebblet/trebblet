@@ -432,7 +432,8 @@ reconciliation:
 # outside.  Run the watchdog, not the engine, under systemd or Docker.
 watchdog:
   heartbeat_interval_s: 1
-  heartbeat_timeout_s: 30          # a stale heartbeat means the core loop is wedged
+  heartbeat_timeout_s: 30          # a stale heartbeat means the core loop is wedged; also the time the
+                                   # engine gets to catch up after the machine was suspended
   startup_grace_s: 120             # time allowed for recovery, reconciliation and warm-up
   check_interval_s: 2
   max_restarts: 5                  # more failures than this inside the window: give up,

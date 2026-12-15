@@ -39,6 +39,7 @@ from tests.ops_helpers import (
     FakeVenue,
     ModuleProxy,
     RecordingApi,
+    SleepyClock,
     VirtualSleep,
     beat,
     build_config,
@@ -137,9 +138,10 @@ class Supervision:
         emergency: Any = "stub",
         dispatcher: Any = "real",
         config: Callable[[dict[str, Any]], None] | None = None,
+        clock: SimClock | None = None,
         **settings: Any,
     ) -> None:
-        self.clock = SimClock(T0)
+        self.clock = clock or SimClock(T0)
         self.data_dir = tmp_path / "var"
         self.config_path = tmp_path / "config.yaml"
         self.env = {"MARKER": "from-the-watchdog-environment"}
@@ -683,6 +685,116 @@ async def test_health_restarts_count_against_the_same_budget_as_crashes(supervis
     assert await s.run() == EXIT_FAULT
     assert s.watchdog.spawned == 3
     assert len(s.emergency.calls) == 1
+
+
+# -- a machine that sleeps ---------------------------------------------------
+
+
+def sleepy(supervise: Callable[..., Supervision], **settings: Any) -> tuple[Supervision, SleepyClock]:
+    clock = SleepyClock(T0)
+    return supervise(clock=clock, heartbeat_timeout_s=30.0, feed_stale_restart_s=300.0, **settings), clock
+
+
+@pytest.mark.parametrize(
+    ("heartbeat_age_s", "engine_fields", "verdict"),
+    [
+        (7200.0, {}, None),
+        (1.0, {"feed_age_s": 7200.0}, None),
+        (1.0, {"store_ok": False}, "the state store is not answering"),
+    ],
+    ids=["heartbeat-from-before-the-sleep", "market-data-from-before-the-sleep", "store-not-answering"],
+)
+def test_after_a_suspend_only_the_two_ages_are_not_held_against_the_engine(
+    supervise, heartbeat_age_s, engine_fields, verdict
+):
+    s = supervise(heartbeat_timeout_s=30.0, feed_stale_restart_s=300.0)
+    heartbeat_at(s, 4242, heartbeat_age_s, **engine_fields)
+    assert s.watchdog.check(4242, 500.0, settling=True) == verdict
+    assert s.watchdog.check(4242, 500.0) is not None  # and at any other time each of them is a reason
+
+
+async def test_a_heartbeat_as_old_as_the_sleep_is_not_a_hung_engine(supervise):
+    """The watchdog wakes before the engine has written its next heartbeat: 25 % of all wake-ups."""
+    s, clock = sleepy(supervise)
+    s.launches(s.engine(exit_after=12, code=EXIT_OK, at={3: lambda: clock.suspend(7200.0)}))
+    assert await s.run() == EXIT_OK
+    assert s.watchdog.spawned == 1
+    assert s.engines[0].signals == []
+    assert s.codes() == ["CLOCK_JUMP"]
+    alert = s.alert("CLOCK_JUMP")
+    assert alert.severity == Severity.WARNING
+    assert "7200s" in alert.message and "suspended" in alert.message
+
+
+async def test_market_data_as_old_as_the_sleep_is_not_a_dead_feed(supervise):
+    """The engine's first heartbeat after the sleep is written before its feed has delivered again."""
+    s, clock = sleepy(supervise)
+
+    def behave(engine: FakeEngine) -> None:
+        def poll(e: FakeEngine) -> None:
+            clock.advance(1.0)
+            if e.polls == 3:
+                clock.suspend(7200.0)
+            beat(s.data_dir, clock, e, feed_age_s=7201.0 if e.polls == 3 else 0.5)
+            if e.polls >= 12:
+                e.exit(EXIT_OK)
+
+        engine.on_poll = poll
+
+    s.launches(behave)
+    assert await s.run() == EXIT_OK
+    assert s.watchdog.spawned == 1
+    assert s.codes() == ["CLOCK_JUMP"]
+
+
+async def test_an_engine_that_stays_silent_after_the_sleep_is_restarted_when_the_settling_time_is_over(
+    supervise,
+):
+    s, clock = sleepy(supervise)
+    s.launches(
+        s.engine(step_s=10.0, beats=3, on_term=-signal.SIGTERM, at={3: lambda: clock.suspend(7200.0)}),
+        s.engine(exit_after=2, code=EXIT_OK),
+    )
+    assert await s.run() == EXIT_OK
+    assert s.watchdog.spawned == 2
+    frozen = s.engines[0]
+    assert frozen.signals == ["TERM"]
+    # asleep at 30 s of running time; looks at 40 s and 50 s fall in the 30 s it has to catch up
+    assert frozen.polls == 6
+    assert s.codes() == ["CLOCK_JUMP", "ENGINE_UNHEALTHY", "ENGINE_RESTART"]
+    assert "heartbeat stale for 7230s" in s.alert("ENGINE_UNHEALTHY").message
+
+
+async def test_a_dead_feed_after_the_sleep_is_restarted_when_the_settling_time_is_over(supervise):
+    s, clock = sleepy(supervise)
+    s.launches(
+        s.engine(step_s=10.0, on_term=EXIT_OK, feed_age_s=7300.0, at={1: lambda: clock.suspend(7200.0)}),
+        s.engine(exit_after=2, code=EXIT_OK),
+    )
+    assert await s.run() == EXIT_OK
+    assert s.watchdog.spawned == 2
+    assert s.engines[0].polls == 4  # looks at 10, 20 and 30 s are within the settling time; 40 s is not
+    assert "market data" in s.alert("ENGINE_UNHEALTHY").message
+
+
+async def test_a_night_of_short_wake_ups_does_not_use_up_the_restart_budget(supervise):
+    """A sleeping laptop wakes briefly, again and again.  None of it may count as a failure."""
+    s, clock = sleepy(supervise, max_restarts=2, restart_window_s=900.0)
+    naps = {n: (lambda: clock.suspend(3600.0)) for n in range(2, 40, 3)}
+    s.launches(s.engine(exit_after=45, code=EXIT_OK, at=naps))
+    assert await s.run() == EXIT_OK
+    assert s.watchdog.spawned == 1
+    assert s.emergency.calls == []
+    assert set(s.codes()) == {"CLOCK_JUMP"}
+
+
+@pytest.mark.parametrize("seconds", [5.0, 15.0])
+async def test_a_small_step_of_the_clock_changes_nothing(supervise, seconds):
+    """Up to half the heartbeat timeout cannot make a fresh heartbeat look stale: no alert, no allowance."""
+    s, clock = sleepy(supervise)
+    s.launches(s.engine(exit_after=8, code=EXIT_OK, at={3: lambda: clock.suspend(seconds)}))
+    assert await s.run() == EXIT_OK
+    assert s.codes() == []
 
 
 # -- disk space -------------------------------------------------------------

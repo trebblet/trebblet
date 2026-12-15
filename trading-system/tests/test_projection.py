@@ -576,6 +576,26 @@ def test_project_command_needs_a_configured_and_present_dsn(
     config = write_config(tmp_path / "named.yaml", "PROJECTION_TEST_DSN")
     assert main(["project", "-c", str(config)]) == EXIT_CONFIG
     assert "PROJECTION_TEST_DSN (PostgreSQL DSN) is not set" in capsys.readouterr().err
+
+
+def test_project_command_says_how_to_get_the_driver_it_was_installed_without(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The driver is an optional extra.  An installation without it (the offline kit, for one)
+    # is told what is missing, and nothing is touched.
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    monkeypatch.setenv("PROJECTION_TEST_DSN", "postgresql://nobody@127.0.0.1:1/none?connect_timeout=2")
+    config = write_config(tmp_path / "system.yaml", "PROJECTION_TEST_DSN")
+    assert main(["project", "-c", str(config)]) == EXIT_CONFIG
+    assert "needs the psycopg driver: pip install 'tradesys[postgres]'" in capsys.readouterr().err
+    assert not (tmp_path / "var").exists()
+
+
+def test_a_single_pass_fails_plainly_without_a_database_or_a_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("psycopg", reason="needs the psycopg driver (the 'postgres' extra)")
+    config = write_config(tmp_path / "named.yaml", "PROJECTION_TEST_DSN")
     # A database that is not there is an error for a single pass, with nothing half-done.
     monkeypatch.setenv("PROJECTION_TEST_DSN", "postgresql://nobody@127.0.0.1:1/none?connect_timeout=2")
     (tmp_path / "var" / "journal").mkdir(parents=True)
@@ -666,6 +686,7 @@ def test_follow_mode_projects_records_as_they_are_written_and_stops_on_sigterm(
 
 
 def test_follow_mode_waits_for_a_database_that_is_away(tmp_path: Path) -> None:
+    pytest.importorskip("psycopg", reason="needs the psycopg driver (the 'postgres' extra)")
     config = write_config(tmp_path / "system.yaml", "PROJECTION_TEST_DSN")
     (tmp_path / "var" / "journal").mkdir(parents=True)
     process = follow(

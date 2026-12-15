@@ -14,6 +14,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -92,6 +93,25 @@ class VirtualSleep:
 
 async def no_sleep(_seconds: float) -> None:
     return None
+
+
+class SleepyClock(SimClock):
+    """A :class:`SimClock` on a machine that can be suspended.
+
+    While the machine sleeps the wall clock moves on and the running clock stands
+    still - which is how a process tells afterwards that it was not running.
+    """
+
+    def __init__(self, start: datetime) -> None:
+        super().__init__(start)
+        self.slept = 0.0
+
+    def suspend(self, seconds: float) -> None:
+        self.slept += seconds
+        self.advance(seconds)
+
+    def monotonic(self) -> float:
+        return super().monotonic() - self.slept
 
 
 # ---------------------------------------------------------------------------

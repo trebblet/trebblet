@@ -273,6 +273,24 @@ for it. The kill switch is not touched, so the next start is an ordinary one. If
 cannot be reached for this, the alert is `EMERGENCY_INCOMPLETE`, the watchdog exits 70, and
 the venue's own order list is the place to look.
 
+### A machine that sleeps
+
+A server never sleeps; a laptop does, and while it sleeps nothing runs: no decisions, no stop
+updates, no reconciliation. Positions at a real venue are protected only by the stops resting
+there. When the machine wakes, the heartbeat is as old as the sleep and so is the market data,
+although nothing is wrong with the engine. The watchdog recognises this in its own clocks (the
+wall clock is suddenly far ahead of the time the machine has been running), says so
+(`CLOCK_JUMP`, with the length of the gap) and gives the engine `heartbeat_timeout_s` of running
+time to write a new heartbeat and receive market data before it judges either again. An engine
+that does not come back in that time is restarted as usual. A clock that is set forward by more
+than half of `heartbeat_timeout_s` looks the same and is treated the same.
+
+The engine itself carries on from where it was. Bars it missed are delivered late by the feed
+and only extend the history: no position is opened on a bar that closed while the machine was
+asleep. The journal simply has no records for that time; its hash chain shows that none are
+missing. To keep a personal computer trading it has to be kept awake (on macOS:
+`caffeinate -i -w PID` with the watchdog's process id, or the Energy settings).
+
 ## 6. Operate
 
 All of these act on the running engine through the control API on loopback, and need
@@ -455,7 +473,7 @@ Every other halt keeps its own rule, and `ts status` lists each one with its key
 |---|---|---|---|
 | CRITICAL | The system has stopped taking risk, or cannot guarantee protection | `KILL_SWITCH`, `ENGINE_FAULT`, `ENGINE_REFUSED_TO_START`, `BROKER_AUTH_FAILED`, `RECOVERY_FAILED`, `EMERGENCY_DONE`, `EMERGENCY_INCOMPLETE`, `EMERGENCY_FAILED`, `FLATTEN_FAILED`, `FLATTEN_INCOMPLETE`, `DISK_LOW`, `STRATEGY_FAULT` | Look now. Check positions at the venue itself. `EMERGENCY_INCOMPLETE` and `EMERGENCY_FAILED` mean the venue could not be secured automatically: do it by hand. |
 | ERROR | Degraded; entries are halted where the fault is | `FEED_STALE`, `FEED_DISCONNECTED`, `BROKER_LINK_DOWN`, `RECONCILIATION_UNREACHABLE`, `ENGINE_RESTART`, `ENGINE_UNHEALTHY`, `STOPPED_WITHOUT_ENGINE`, `NEWS_CALENDAR_STALE`, `STRATEGY_HEALTH`, `FOREIGN_FILL`, `CONFIG_RELOAD_REFUSED` | Look today. Most clear themselves; find out why it happened. |
-| WARNING | Handled, worth knowing | `DATA_GAP`, `UNEXPECTED_FILL`, `ORDER_OUTCOME_UNKNOWN`, `STOP_UPDATE_FAILED`, `TAKE_PROFIT_NOT_PLACED`, `UNMANAGED_POSITION`, `ENTRIES_CANCELLED`, `CONFIG_RELOADED`, `MANUAL_HALT`, `RESUMED`, `PROBATION`, `WEEKEND_FLATTEN` | Read at the next review. |
+| WARNING | Handled, worth knowing | `DATA_GAP`, `UNEXPECTED_FILL`, `ORDER_OUTCOME_UNKNOWN`, `STOP_UPDATE_FAILED`, `TAKE_PROFIT_NOT_PLACED`, `UNMANAGED_POSITION`, `ENTRIES_CANCELLED`, `CONFIG_RELOADED`, `MANUAL_HALT`, `RESUMED`, `PROBATION`, `WEEKEND_FLATTEN`, `CLOCK_JUMP` | Read at the next review. |
 | INFO | Activity | `ENGINE_STARTED`, `FILL`, `TRADE_CLOSED`, `ENTRY_REJECTED`, `EOD_SUMMARY`, `FEED_RECOVERED` | None. |
 
 The end-of-day summary (`EOD_SUMMARY`, at `system.rollover`) carries, for each book, the day's

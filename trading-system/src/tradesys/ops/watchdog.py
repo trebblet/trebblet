@@ -10,6 +10,12 @@ itself except what it can check from outside:
 * market data is flowing while the market is open;
 * memory is within bounds, the disk has room, the state store answers.
 
+A computer that was suspended is not a hung engine.  The heartbeat is then as old as
+the sleep, and so is the market data, although nothing is wrong.  The watchdog sees the
+suspend in its own clocks - the wall clock is suddenly far ahead of the running clock -
+and gives the engine one heartbeat timeout of running time to catch up before it judges
+those two ages again.
+
 Reactions are bounded.  A dead or hung engine is restarted with exponential
 back-off; start-up restores state from the store and reconciles with the venue
 before trading resumes.  When restarts keep failing the watchdog stops trying,
@@ -141,8 +147,13 @@ class Watchdog:
     # checks
     # ------------------------------------------------------------------
 
-    def check(self, pid: int, uptime_s: float) -> str | None:
-        """Why the engine must be restarted, or None when it looks healthy."""
+    def check(self, pid: int, uptime_s: float, *, settling: bool = False) -> str | None:
+        """Why the engine must be restarted, or None when it looks healthy.
+
+        ``settling``: the machine has just come out of a suspend (or its clock was set
+        forward).  The age of the heartbeat and of the market data then measure the sleep,
+        not the engine, and are not held against it.
+        """
         heartbeat = read_heartbeat(self.data_dir / HEARTBEAT_FILE)
         own = heartbeat is not None and heartbeat.get("pid") == pid
         if not own or heartbeat is None:
@@ -154,13 +165,16 @@ class Watchdog:
         except (KeyError, ValueError):
             return "unreadable heartbeat"
         if age > self.cfg.heartbeat_timeout_s:
+            if settling:
+                return None  # written before the suspend: it says nothing about the engine now
             return f"heartbeat stale for {age:.0f}s (the core loop is not turning)"
         engine = heartbeat.get("engine") or {}
         if engine.get("store_ok") is False:
             return "the state store is not answering"
         feed_age = engine.get("feed_age_s")
         if (
-            engine.get("market_open")
+            not settling
+            and engine.get("market_open")
             and isinstance(feed_age, int | float)
             and feed_age > self.cfg.feed_stale_restart_s
         ):
@@ -206,6 +220,8 @@ class Watchdog:
         restarted.
         """
         started = self._wall.monotonic()
+        seen_wall, seen_running = self._wall.now(), started
+        settle_until = started
         while True:
             try:
                 await asyncio.wait_for(child.wait(), timeout=self.cfg.check_interval_s)
@@ -216,7 +232,21 @@ class Watchdog:
                 await self._terminate(child)
                 return "stopped by operator", False
             await self._check_disk()
-            problem = self.check(child.pid, self._wall.monotonic() - started)
+            wall, running = self._wall.now(), self._wall.monotonic()
+            # Between two looks both clocks advance alike, unless this machine was suspended
+            # (the running clock stands still while it sleeps) or its clock was set forward.
+            jump = (wall - seen_wall).total_seconds() - (running - seen_running)
+            seen_wall, seen_running = wall, running
+            if jump > self.cfg.heartbeat_timeout_s / 2:
+                settle_until = running + self.cfg.heartbeat_timeout_s
+                await self._alert(
+                    Severity.WARNING,
+                    "CLOCK_JUMP",
+                    f"the clock is {jump:.0f}s further on than this machine has been running: it was "
+                    "suspended (nothing ran meanwhile), or its clock was set. The engine has "
+                    f"{self.cfg.heartbeat_timeout_s:.0f}s to catch up before its heartbeat is judged again.",
+                )
+            problem = self.check(child.pid, running - started, settling=running < settle_until)
             if problem is not None:
                 await self._alert(Severity.ERROR, "ENGINE_UNHEALTHY", f"restarting the engine: {problem}")
                 await self._terminate(child)
