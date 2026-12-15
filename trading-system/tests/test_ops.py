@@ -55,6 +55,7 @@ from tradesys.core.errors import (
     TradesysError,
     TransientBrokerError,
     UnknownOrderOutcome,
+    UnsupportedPlatform,
 )
 from tradesys.core.ids import is_own_order_id, order_id, role_of_order_id
 from tradesys.core.instruments import FxRates
@@ -3089,6 +3090,16 @@ def test_a_lock_file_left_behind_by_a_dead_engine_does_not_block_the_next_start(
 
 def test_already_running_is_an_error_the_cli_reports_cleanly():
     assert issubclass(AlreadyRunning, TradesysError)
+
+
+def test_where_there_are_no_file_locks_the_lock_says_where_the_engine_can_run(tmp_path, monkeypatch):
+    """Windows outside WSL has no ``fcntl``: a clear refusal, not an import error."""
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # makes ``import fcntl`` fail as it does there
+    path = tmp_path / "var" / LOCK_FILE
+    with pytest.raises(UnsupportedPlatform, match=r"Linux or macOS.*WSL 2 or the container image"):
+        ProcessLock(path).acquire()
+    assert not path.exists() and not path.parent.exists()  # refused before anything was created
+    assert issubclass(UnsupportedPlatform, TradesysError)
 
 
 def test_a_lock_held_by_another_process_is_respected_and_freed_when_that_process_dies(tmp_path):

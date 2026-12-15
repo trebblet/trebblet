@@ -427,7 +427,7 @@ before the engine continues.
 | 0 | clean stop (operator, signal, or the end of a replay) | exits as well |
 | 70 | internal fault: state can no longer be trusted | restart with back-off |
 | 75 | another engine holds the data directory | wait and retry during the start-up grace, then give up |
-| 78 | configuration or credentials refused | do not restart; alert; cancel entries an earlier engine left resting at a real venue |
+| 78 | configuration or credentials refused, or no POSIX file locks on this operating system | do not restart; alert; cancel entries an earlier engine left resting at a real venue |
 
 Files in `system.data_dir`:
 

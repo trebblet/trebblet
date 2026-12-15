@@ -11,6 +11,7 @@ build/
 *.egg-info/
 var/
 data/
+wheelhouse/
 tests/
 docs/
 .env

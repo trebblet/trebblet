@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
 
-from tradesys.core.errors import TradesysError
+from tradesys.core.errors import TradesysError, UnsupportedPlatform
 from tradesys.core.serde import dumps
 
 HEARTBEAT_FILE = "heartbeat.json"
@@ -34,7 +34,14 @@ class ProcessLock:
         self._handle: IO[str] | None = None
 
     def acquire(self) -> None:
-        import fcntl
+        try:
+            import fcntl
+        except ImportError as exc:  # Windows outside WSL: no advisory locks of this kind
+            raise UnsupportedPlatform(
+                "this operating system has no POSIX file locks, which are what keeps two engines "
+                "off one data directory: run the engine on Linux or macOS, or on Windows inside "
+                "WSL 2 or the container image"
+            ) from exc
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         handle = self.path.open("a+", encoding="utf-8")

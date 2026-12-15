@@ -19,3 +19,6 @@ config/calendar.yaml
 
 # generated or downloaded market data and research output
 /data/
+
+# dependencies downloaded for an offline install (docs/deployment.md, section 2C)
+/wheelhouse/

@@ -28,6 +28,10 @@ class DataIntegrityError(TradesysError):
     """Market data violated an invariant the system refuses to trade on."""
 
 
+class UnsupportedPlatform(TradesysError):
+    """This operating system lacks something the engine cannot run safely without."""
+
+
 class StoreError(TradesysError):
     """The persistence layer failed; the engine must fail safe."""
 

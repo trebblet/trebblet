@@ -12,7 +12,7 @@ from pathlib import Path
 from tradesys.config.loader import load_config
 from tradesys.config.schema import AppConfig, TelegramSinkConfig
 from tradesys.core.clock import Clock, SystemClock, VirtualClock
-from tradesys.core.errors import ConfigError, JournalCorruption, StoreError
+from tradesys.core.errors import ConfigError, JournalCorruption, StoreError, UnsupportedPlatform
 from tradesys.core.types import Bar
 from tradesys.data.feed import MarketDataFeed
 from tradesys.data.paced import replay_feed, replay_start, synthetic_feed
@@ -101,6 +101,10 @@ class LiveApp:
         except AlreadyRunning as exc:
             log.critical("not starting: %s", exc)
             return EXIT_LOCKED
+        except UnsupportedPlatform as exc:
+            # Nothing a restart could change: the same status as a refused configuration.
+            log.critical("not starting: %s", exc)
+            return EXIT_CONFIG
         except OSError as exc:
             log.critical("cannot use the data directory %s: %s", data_dir, exc)
             return EXIT_CONFIG

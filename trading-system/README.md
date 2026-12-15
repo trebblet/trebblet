@@ -93,12 +93,42 @@ In a second shell with the same `TRADESYS_API_TOKEN`:
 `gen-data` writes synthetic bars. They exercise the machinery and say nothing about whether a
 strategy has an edge. `tradesys --help` lists every command.
 
+## On your own computer, without a network
+
+The example configuration makes no connection to anything: prices come from a built-in
+generator and orders go to the simulated venue. Only installing the dependencies needs a
+network, and only once if you keep them in a folder beside the project:
+
+```bash
+# while online, once: fetch everything the install needs into wheelhouse/ (about 40 MB)
+python3 -m venv .venv
+.venv/bin/pip download -c requirements.lock -d wheelhouse ".[dev,postgres]" "hatchling>=1.21" editables
+
+# from then on, with no connection
+.venv/bin/pip install --no-index --find-links wheelhouse -c requirements.lock -e ".[dev,postgres]"
+```
+
+After that the whole quick start works offline: the tests, the backtest, the walk-forward
+study, and the engine under its watchdog with the control commands. `wheelhouse/` fits the
+operating system and Python version it was downloaded on.
+
+A connection is needed only for a real venue (OANDA, and `fetch-history`), for alert channels
+other than the log, and for a PostgreSQL mirror on another machine.
+
+| Computer | How |
+|---|---|
+| Linux | As above. This is where the system was built and tested. |
+| macOS | As above, with Python 3.11 or later. Expected to work; not tested. |
+| Windows | Inside WSL 2, then as on Linux; or with Docker Desktop and the image in `deploy/`. Not directly: the engine relies on POSIX file locks and signals and refuses to start without them. |
+
+The details are in section 2C of [docs/deployment.md](docs/deployment.md).
+
 ## What was verified
 
 All of this ran in one Linux container on Python 3.13:
 
-- **Tests:** 2,193 passed and 1 skipped with a PostgreSQL 16 server available
-  (`TRADESYS_TEST_POSTGRES_DSN` set); 2,184 passed and 10 skipped without one. The one test
+- **Tests:** 2,195 passed and 1 skipped with a PostgreSQL 16 server available
+  (`TRADESYS_TEST_POSTGRES_DSN` set); 2,186 passed and 10 skipped without one. The one test
   skipped in both runs needs an IPv6 loopback, which the container did not have. The suite
   takes about a minute and a half and includes real watchdog and engine processes driven
   through the command line.
@@ -115,6 +145,9 @@ All of this ran in one Linux container on Python 3.13:
 - **Host install:** the steps in [docs/deployment.md](docs/deployment.md) were executed as
   written, with the watchdog running as the unprivileged service account (also on an earlier
   build).
+- **With the network removed** (a sandbox with only a loopback interface): the install from
+  `wheelhouse/`, the whole test-suite, this quick start including the watchdog and the
+  kill-switch drill. The container image did the same drill under `docker run --network none`.
 
 ## What was not verified
 
@@ -125,6 +158,8 @@ All of this ran in one Linux container on Python 3.13:
 - **TimescaleDB** conversion of the mirror's tables is documented, not run. The mirror itself
   is tested against PostgreSQL 16.
 - **Telegram, Discord, e-mail and webhook** delivery is tested against local fakes.
+- **macOS and Windows.** Everything ran on Linux. WSL 2 and Docker Desktop are Linux underneath,
+  but neither was tried.
 
 Known limitations are listed in [docs/architecture.md](docs/architecture.md) and at the end of
 the deployment guide. The one to know before anything else: a stop is a separate order placed

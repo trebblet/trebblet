@@ -9,6 +9,7 @@ with files in the data directory, and with signals.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import socket
@@ -453,6 +454,23 @@ async def test_a_second_engine_on_the_same_data_directory_is_refused(launch: Lau
     # The first one never noticed.
     await open_trade(live)
     assert await live.stop() == EXIT_OK
+
+
+async def test_an_operating_system_without_file_locks_is_refused_like_a_bad_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without the lock two engines could write one ledger, so the engine does not start at all."""
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # what ``import fcntl`` meets on Windows
+    harness = LiveHarness(tmp_path)
+    with caplog.at_level(logging.CRITICAL, logger="tradesys.app"):
+        code = await asyncio.wait_for(
+            LiveApp(harness.config_path, env=harness.env).run(install_signals=False), 10
+        )
+    # The status that tells the watchdog not to try again.
+    assert code == EXIT_CONFIG
+    assert "WSL 2 or the container image" in caplog.text
+    assert not (harness.data_dir / "state.sqlite").exists()
+    assert not (harness.data_dir / "journal").exists()
 
 
 @pytest.mark.parametrize(

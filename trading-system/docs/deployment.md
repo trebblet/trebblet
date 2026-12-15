@@ -45,10 +45,15 @@ One engine owns one data directory (`engine.lock`); a second start on the same d
 with status 75. Two engines on one venue account need different `system.client_id_prefix`
 values, and are best avoided.
 
+Linux is where the system was built and tested. macOS is expected to work and has not been
+tested. On Windows the engine runs inside WSL 2 or the container only: it relies on POSIX file
+locks and signals, and where there are none it refuses to start (status 78) and says why.
+
 ## 2. Install
 
-Pick one of the two. Both install the dependency versions pinned in `requirements.lock`, which
-are the versions the test-suite ran against.
+Pick one. All of them install the dependency versions pinned in `requirements.lock`, which
+are the versions the test-suite ran against. A and B are for a host that trades; C is for
+research, paper and shadow trading on a computer of your own.
 
 ### A. Host service (systemd)
 
@@ -105,6 +110,56 @@ ts status -c /etc/tradesys/system.yaml
 Behind a TLS-inspecting proxy, pass its CA bundle to the build as a secret (it is used for the
 downloads and not stored in the image):
 `docker build --secret id=ca_bundle,src=/path/to/ca.crt -f deploy/Dockerfile -t tradesys:local .`
+
+### C. Your own computer, with or without a network
+
+No service account is needed for research, paper and shadow trading: a source checkout and a
+virtual environment are enough, and state goes to `var/` beside the project.
+
+```bash
+python3 -m venv .venv                       # Python 3.11 or later
+.venv/bin/pip install -c requirements.lock -e ".[dev,postgres]"
+.venv/bin/tradesys validate-config -c config/system.example.yaml
+```
+
+From here the quick start in the README applies. With the example configuration the system
+makes no connection to anything: the feed is the built-in generator (`data.feed.type:
+synthetic`, or `replay` for bar files of your own), every book is on the simulated venue, the
+only alert sink is the log, and the control API listens on loopback. A connection is needed
+for a real venue (`books.live`, `data.feed.type: oanda`, `tradesys fetch-history`), for the
+Telegram, Discord, webhook and e-mail sinks, and for a PostgreSQL mirror that is not on the
+same machine.
+
+**Installing without a network.** Fetch what the install needs once, while online, and keep
+the folder (about 40 MB):
+
+```bash
+.venv/bin/pip download -c requirements.lock -d wheelhouse ".[dev,postgres]" "hatchling>=1.21" editables
+```
+
+`hatchling` and `editables` are what pip uses to build the package itself. Later, on the same
+operating system and Python version, with no connection:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --no-index --find-links wheelhouse -c requirements.lock -e ".[dev,postgres]"
+```
+
+**The container without a network.** Build the image while online; after that it needs nothing
+from outside. One engine, with its state in a named volume:
+
+```bash
+cp config/system.example.yaml config/system.yaml    # then set system.data_dir: /var/lib/tradesys
+docker build -f deploy/Dockerfile -t tradesys:local .
+docker run -d --name tradesys --init --network none \
+  -e TRADESYS_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+  -v "$PWD/config:/etc/tradesys:ro" -v tradesys-data:/var/lib/tradesys tradesys:local
+docker exec tradesys tradesys status -c /etc/tradesys/system.yaml
+```
+
+**Windows.** Use WSL 2 (`wsl --install` in an administrator PowerShell, restart, open Ubuntu,
+check that `python3 --version` says 3.11 or later, then follow the Linux steps inside it), or
+Docker Desktop with the commands above. Neither was tried while building this.
 
 ## 3. Configure
 
@@ -204,7 +259,7 @@ ts status -c /etc/tradesys/system.yaml          # safe mode, halts, books, strat
 | 0 | Clean stop (`ts stop`, SIGTERM) | exits 0 | stays stopped |
 | 70 | Engine fault | restarts the engine with back-off; after `max_restarts` inside `restart_window_s` it engages the kill switch, secures the venue itself (cancels resting entries; closes positions if `flatten_on_recovery_failure`) and exits 70 | restarts the watchdog a few times; the engine then starts halted, because the kill file is still there |
 | 75 | Another engine holds the data directory | waits `startup_grace_s`, then exits 75 | restarts |
-| 78 | Configuration or credentials refused | exits 78 without restarting; with a real venue configured it first cancels the entry orders an earlier engine may have left resting (`ENTRIES_CANCELLED`) | **not restarted**: fix the configuration |
+| 78 | Configuration or credentials refused, or an operating system the engine cannot run on | exits 78 without restarting; with a real venue configured it first cancels the entry orders an earlier engine may have left resting (`ENTRIES_CANCELLED`) | **not restarted**: fix the configuration |
 
 On a clean stop the engine cancels its resting entry orders at a real venue. Open positions
 stay open and **keep their protective orders at the venue**; they are picked up again at the
@@ -508,6 +563,10 @@ On the final code:
   succeeded, a kill-switch drill behaved as section 8 says, `docker stop` ended it with status
   0, and the journal it wrote verified.
 - The PostgreSQL mirror against PostgreSQL 16 (in the test-suite).
+- Section 2C with the network removed (a network namespace with only a loopback interface):
+  the install from `wheelhouse/`, the whole test-suite, the README quick start, and the
+  watchdog with the operator cycle of section 8. The container did that cycle under
+  `docker run --network none`.
 
 On an earlier build, before the last round of fixes to the operations code (the packaging,
 the units and the commands used have not changed since):
@@ -537,6 +596,9 @@ Not verified, and to be treated accordingly:
 - **TimescaleDB.** The hypertable statement in `docs/project-structure.md` was not run.
 - **Telegram, Discord, e-mail and webhook delivery** are tested against local fakes, not the
   real services.
+- **macOS and Windows.** Everything ran on Linux. WSL 2 and Docker Desktop are Linux
+  underneath, but neither was tried; the refusal on Windows itself is tested by taking the
+  lock module away, not on Windows.
 
 Limitations to keep in mind while operating:
 
