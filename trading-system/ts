@@ -1,0 +1,13 @@
+#!/bin/sh
+# tradesys on this computer:  ./ts start | status | kill | resume | stop | check | help
+# Runs scripts/ts.py with this folder's own Python environment (made by install.sh).
+unset CDPATH
+here=$(cd "$(dirname "$0")" && pwd -P) || exit 1
+if [ ! -x "$here/.venv/bin/python" ]; then
+    echo "tradesys is not installed in this folder yet, or the folder was moved. Run:" >&2
+    echo "  sh \"$here/install.sh\"" >&2
+    exit 1
+fi
+# A Python environment of the shell this is run from must not leak into this one.
+unset PYTHONHOME PYTHONPATH
+exec "$here/.venv/bin/python" "$here/scripts/ts.py" "$@"

@@ -12,6 +12,11 @@ build/
 var/
 data/
 wheelhouse/
+.python/
+.python.new/
+install.log
+KIT.json
+START-HERE.txt
 tests/
 docs/
 .env

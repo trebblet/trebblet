@@ -91,63 +91,95 @@ In a second shell with the same `TRADESYS_API_TOKEN`:
 ```
 
 `gen-data` writes synthetic bars. They exercise the machinery and say nothing about whether a
-strategy has an edge. `tradesys --help` lists every command.
+strategy has an edge. `tradesys --help` lists every command. On a computer of your own,
+`sh install.sh` does the installing and `./ts` shortens the rest: the next section.
 
 ## On your own computer, without a network
 
 The example configuration makes no connection to anything: prices come from a built-in
-generator and orders go to the simulated venue. Only installing the dependencies needs a
-network, and only once if you keep them in a folder beside the project:
+generator and orders go to the simulated venue. The folder installs into itself and is
+operated from there:
 
 ```bash
-# while online, once: fetch everything the install needs into wheelhouse/ (about 40 MB)
-python3 -m venv .venv
-.venv/bin/pip download -c requirements.lock -d wheelhouse ".[dev,postgres]" "hatchling>=1.21" editables
-
-# from then on, with no connection
-.venv/bin/pip install --no-index --find-links wheelhouse -c requirements.lock -e ".[dev,postgres]"
+sh install.sh        # once: its own Python environment and dependencies, then a self-check
+./ts start           # watchdog and engine, in the background
+./ts status
+./ts kill            # emergency stop; ./ts resume lifts it
+./ts stop
 ```
 
-After that the whole quick start works offline: the tests, the backtest, the walk-forward
-study, and the engine under its watchdog with the control commands. `wheelhouse/` fits the
-operating system and Python version it was downloaded on.
+`install.sh` writes nothing outside the folder. It ends with `./ts check`, eleven steps in a
+throw-away folder: the configuration, a backtest and its journal, then a real watchdog and
+engine with the kill switch engaged and lifted, a clean stop and a verified journal. `./ts` is
+the `tradesys` command with this folder's configuration (`config/system.yaml`, copied from the
+example the first time) and control token (`.env`, created the first time); `./ts help` lists
+the rest.
+
+For a computer with no connection at all, build an **offline kit** on one that has a
+connection:
+
+```bash
+python scripts/make_offline_kit.py --target macos-arm64      # or: linux-x86_64
+```
+
+`dist/tradesys-offline-macos-arm64.zip` (about 35 MB) holds the project, every dependency as a
+wheel for the target, an unmodified CPython 3.13 for the target (python-build-standalone,
+pinned by checksum) and `START-HERE.txt`, instructions for someone who has never opened a
+terminal. On the target: unzip, `sh install.sh`; nothing is downloaded. A kit is written only
+if it would install: the builder resolves the dependencies for the target and not for the
+machine it runs on, and for a Mac it reads every compiled file for its chip, its code signature
+and the macOS version it needs.
 
 A connection is needed only for a real venue (OANDA, and `fetch-history`), for alert channels
 other than the log, and for a PostgreSQL mirror on another machine.
 
-| Computer | How |
-|---|---|
-| Linux | As above. This is where the system was built and tested. |
-| macOS | As above, with Python 3.11 or later. Expected to work; not tested. |
-| Windows | Inside WSL 2, then as on Linux; or with Docker Desktop and the image in `deploy/`. Not directly: the engine relies on POSIX file locks and signals and refuses to start without them. |
+| Computer | How | Run and tested |
+|---|---|---|
+| Linux, x86-64 | `sh install.sh`, from the package index or from a kit | Yes, including the kit with the network removed. |
+| macOS, Apple chip | The `macos-arm64` kit | **Not on a Mac.** The kit is checked when it is built and its procedure is the one tested on Linux; the installer's self-check is the test on the Mac itself. |
+| macOS on Intel, Linux on ARM | `sh install.sh` with Python 3.11 to 3.14 installed and a connection | No. |
+| Windows | Inside WSL 2, then as on Linux; or with Docker Desktop and the image in `deploy/`. Not directly: the engine relies on POSIX file locks and signals and refuses to start without them. | No. |
 
-The details are in section 2C of [docs/deployment.md](docs/deployment.md).
+A laptop sleeps, and while it sleeps nothing runs. The watchdog tells a computer that slept
+from an engine that hung, and `./ts start --awake` keeps a Mac from sleeping by itself. The
+details are in sections 2C and 5 of [docs/deployment.md](docs/deployment.md).
 
 ## What was verified
 
-All of this ran in one Linux container on Python 3.13:
+All of this ran in one Linux container (x86-64):
 
-- **Tests:** 2,195 passed and 1 skipped with a PostgreSQL 16 server available
-  (`TRADESYS_TEST_POSTGRES_DSN` set); 2,186 passed and 10 skipped without one. The one test
+- **Tests:** 2,259 passed and 1 skipped with a PostgreSQL 16 server available
+  (`TRADESYS_TEST_POSTGRES_DSN` set); 2,250 passed and 10 skipped without one. The one test
   skipped in both runs needs an IPv6 loopback, which the container did not have. The suite
-  takes about a minute and a half and includes real watchdog and engine processes driven
-  through the command line.
+  takes about two minutes and includes real watchdog and engine processes driven through the
+  command line. That is on Python 3.13; it also passed on 3.11, 3.12 and 3.14.
 - **Static checks:** `ruff check` clean; `mypy --strict` clean on 81 source files.
-- **This quick start, verbatim, from a fresh copy and a fresh virtual environment:**
+- **The quick start, verbatim, from a fresh copy and a fresh virtual environment:**
   `validate-config`, `gen-data`, `backtest --journal`, `verify-journal`, `walk-forward`, then
   the watchdog with `status`, `kill`, a refused `resume`, `resume --remove-kill-file` and
   `stop`; the watchdog exited 0 and the journal verified.
+- **The offline kit.** `scripts/make_offline_kit.py --target linux-x86_64` built one. An
+  ordinary user account unpacked it into a folder with a space in its name, with the network
+  removed (a sandbox with only a loopback interface) and at most 256 open files, which is the
+  default on a Mac. `sh install.sh` set it up with the kit's own Python and passed its
+  self-check; `./ts test` passed the whole suite; `./ts start`, `kill`, `status`, `resume` and
+  `stop` did what they say and the journal verified. The same with the temporary folder behind
+  a symbolic link, as on a Mac, and from a kit without its own Python on each of Python 3.11,
+  3.12, 3.13 and 3.14. Without a kit, `sh install.sh` installed from the package index and
+  passed its self-check.
+- **A computer that sleeps.** The clock of a running watchdog and engine was moved hours ahead
+  while the time the machine had been running stood still, which is what a suspend looks like
+  from inside. The watchdog reported the jump and kept its engine in 8 runs of 8, and it
+  restarted an engine that really was frozen half a minute after "waking". Before that was
+  built it restarted a healthy engine in 5 runs of 8.
 - **Container:** the image builds from `deploy/Dockerfile` with the pinned dependencies and
   runs the watchdog and engine as an unprivileged user; health check, kill-switch drill and
-  `docker stop` (status 0) were run on the final code. The compose stack (engine, PostgreSQL
-  16, journal mirror) ran, mirrored records and stopped cleanly on an earlier build; the
-  packaging has not changed since.
+  `docker stop` (status 0) under `docker run --network none`. The compose stack (engine,
+  PostgreSQL 16, journal mirror) ran, mirrored records and stopped cleanly on an earlier build;
+  the packaging has not changed since.
 - **Host install:** the steps in [docs/deployment.md](docs/deployment.md) were executed as
   written, with the watchdog running as the unprivileged service account (also on an earlier
   build).
-- **With the network removed** (a sandbox with only a loopback interface): the install from
-  `wheelhouse/`, the whole test-suite, this quick start including the watchdog and the
-  kill-switch drill. The container image did the same drill under `docker run --network none`.
 
 ## What was not verified
 
@@ -158,8 +190,12 @@ All of this ran in one Linux container on Python 3.13:
 - **TimescaleDB** conversion of the mirror's tables is documented, not run. The mirror itself
   is tested against PostgreSQL 16.
 - **Telegram, Discord, e-mail and webhook** delivery is tested against local fakes.
-- **macOS and Windows.** Everything ran on Linux. WSL 2 and Docker Desktop are Linux underneath,
-  but neither was tried.
+- **macOS.** Nothing has run on a Mac. The Mac kit's contents are checked when it is built, and
+  its installer and launcher are the ones tested on Linux; what is particular to a Mac rests on
+  Apple's published behaviour and not on a run: unpacking the kit's Python so that macOS does
+  not refuse it as an unchecked download, and `caffeinate` behind `./ts start --awake`. The
+  first `sh install.sh` on a Mac is therefore a test, and its self-check is what tells.
+- **Windows.** WSL 2 and Docker Desktop are Linux underneath, but neither was tried.
 
 Known limitations are listed in [docs/architecture.md](docs/architecture.md) and at the end of
 the deployment guide. The one to know before anything else: a stop is a separate order placed
@@ -178,7 +214,8 @@ practice-account stage as the next review, not as a formality.
 config/    example configuration, news calendar, walk-forward study
 deploy/    Dockerfile, docker-compose.yml, systemd units
 docs/      architecture, schemas and state machines, project structure, deployment
-scripts/   lock_requirements.py
+scripts/   ts.py (behind ./ts), make_offline_kit.py, lock_requirements.py
 src/       the tradesys package
 tests/     pytest suite and its rigs (including a fake OANDA)
+install.sh installs into this folder;  ts  starts, stops and operates it from here
 ```

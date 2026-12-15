@@ -8,6 +8,9 @@ trading-system/
 ├── pyproject.toml               package metadata, dependencies, ruff / mypy / pytest settings
 ├── requirements.lock            runtime dependencies pinned to the versions the tests ran against
 ├── .env.example                 the environment variables that hold secrets (names only)
+├── install.sh                   installs into this folder: own environment, pinned
+│                                dependencies, self-check (deployment guide, section 2C)
+├── ts                           ./ts start | status | kill | resume | stop | check
 ├── config/
 │   ├── system.example.yaml      complete configuration and risk policy, commented
 │   ├── calendar.example.yaml    economic calendar format (placeholder events)
@@ -16,7 +19,11 @@ trading-system/
 │   ├── Dockerfile               unprivileged image: pinned dependencies, heartbeat health check
 │   ├── docker-compose.yml       watchdog + engine, optional PostgreSQL mirror
 │   └── systemd/                 tradesys.service, tradesys-projector.service
-├── scripts/lock_requirements.py regenerates requirements.lock after a deliberate upgrade
+├── scripts/
+│   ├── ts.py                    what ./ts runs: start and stop in the background, secrets
+│   │                            file, self-check; everything else goes to tradesys
+│   ├── make_offline_kit.py      one zip that installs without a network, for Linux or a Mac
+│   └── lock_requirements.py     regenerates requirements.lock after a deliberate upgrade
 ├── docs/
 │   ├── architecture.md          assumptions, components, event flow, failure model
 │   ├── schemas-and-state-machines.md

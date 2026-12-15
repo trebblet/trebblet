@@ -45,9 +45,10 @@ One engine owns one data directory (`engine.lock`); a second start on the same d
 with status 75. Two engines on one venue account need different `system.client_id_prefix`
 values, and are best avoided.
 
-Linux is where the system was built and tested. macOS is expected to work and has not been
-tested. On Windows the engine runs inside WSL 2 or the container only: it relies on POSIX file
-locks and signals, and where there are none it refuses to start (status 78) and says why.
+Linux is where the system was built and tested. For a Mac there is the offline kit of
+section 2C; it has not been run on a Mac (section 12). On Windows the engine runs inside WSL 2
+or the container only: it relies on POSIX file locks and signals, and where there are none it
+refuses to start (status 78) and says why.
 
 ## 2. Install
 
@@ -113,37 +114,96 @@ downloads and not stored in the image):
 
 ### C. Your own computer, with or without a network
 
-No service account is needed for research, paper and shadow trading: a source checkout and a
-virtual environment are enough, and state goes to `var/` beside the project.
+No service account is needed for research, paper and shadow trading. The project folder
+installs into itself and is operated from there; state goes to `var/` beside the code.
 
 ```bash
-python3 -m venv .venv                       # Python 3.11 or later
-.venv/bin/pip install -c requirements.lock -e ".[dev,postgres]"
-.venv/bin/tradesys validate-config -c config/system.example.yaml
+sh install.sh            # once
+./ts start
 ```
 
-From here the quick start in the README applies. With the example configuration the system
-makes no connection to anything: the feed is the built-in generator (`data.feed.type:
-synthetic`, or `replay` for bar files of your own), every book is on the simulated venue, the
-only alert sink is the log, and the control API listens on loopback. A connection is needed
-for a real venue (`books.live`, `data.feed.type: oanda`, `tradesys fetch-history`), for the
-Telegram, Discord, webhook and e-mail sinks, and for a PostgreSQL mirror that is not on the
-same machine.
+**`install.sh`** works only inside the project folder and writes nothing outside it:
 
-**Installing without a network.** Fetch what the install needs once, while online, and keep
-the folder (about 40 MB):
+1. It picks a Python: the one named by `TRADESYS_PYTHON`; otherwise the one an offline kit
+   brings, unpacked into `.python/`; otherwise a Python 3.11 to 3.14 found on the computer
+   (not Apple's `/usr/bin/python3`, which is a placeholder for the developer tools).
+2. It creates the virtual environment `.venv/` with it.
+3. It installs the dependencies at the versions of `requirements.lock`, pytest, and the
+   project itself in editable mode: from `wheelhouse/` when the folder has one, and then no
+   network is used; from the package index otherwise.
+4. It runs `./ts check`, unless told `--no-check`.
+
+What the tools printed is in `install.log`. The installer refuses to run while tradesys is
+running from the folder. The environment records where the folder is, so after moving or
+renaming the folder, run the installer again (`./ts` says so when that is the case). To remove
+everything: `./ts stop`, then delete the folder.
+
+**`./ts`** is the `tradesys` command for this folder, with what a server gets from systemd or
+Docker added:
+
+| Command | What it does |
+|---|---|
+| `./ts start` | The first time, copies `config/system.example.yaml` to `config/system.yaml` and creates `.env` with a random control token, readable by its owner only. Starts the watchdog detached from the terminal (it survives closing the window; its output goes to `var/logs/watchdog.out`), waits for the engine's first heartbeat and prints the status. With `--awake`, on macOS, `caffeinate` holds off idle sleep for as long as the watchdog lives. |
+| `./ts stop` | Asks the engine to stop and waits until the watchdog has gone. |
+| `./ts status`, `kill`, `resume`, and every other `tradesys` command | Passed on with `-c config/system.yaml` and the token. `./ts resume` also removes the kill file (`--remove-kill-file`). |
+| `./ts check` | The self-check, in a temporary folder with a data directory, control port and token of its own: the folder's configuration is valid; price data is generated; a backtest runs and its journal verifies; a watchdog and engine start, answer, are halted by the kill switch and released again, stop with status 0, and their journal verifies. It does not touch `var/` or a running engine. |
+| `./ts logs [N]` | The last lines of `var/logs/engine.log`. |
+| `./ts test` | The test-suite. |
+
+Where sections 5 to 11 write `ts COMMAND -c /etc/tradesys/system.yaml`, here it is
+`./ts COMMAND`. Nothing restarts tradesys after the computer itself was restarted: run
+`./ts start` again (the kill switch and all halts are still in force then, as after any
+restart).
+
+With the example configuration the system makes no connection to anything: the feed is the
+built-in generator (`data.feed.type: synthetic`, or `replay` for bar files of your own), every
+book is on the simulated venue, the only alert sink is the log, and the control API listens on
+loopback. A connection is needed for a real venue (`books.live`, `data.feed.type: oanda`,
+`tradesys fetch-history`), for the Telegram, Discord, webhook and e-mail sinks, and for a
+PostgreSQL mirror that is not on the same machine. `install.sh` leaves the PostgreSQL driver
+out; `.venv/bin/pip install -c requirements.lock -e ".[postgres]"` adds it.
+
+**An offline kit** is one zip file that installs on a computer with no network at all. Build
+it where there is one, on any system, with a Python 3.11 or later that has pip (this folder's
+own `.venv/bin/python` will do):
 
 ```bash
-.venv/bin/pip download -c requirements.lock -d wheelhouse ".[dev,postgres]" "hatchling>=1.21" editables
+python scripts/make_offline_kit.py --target macos-arm64       # a Mac with an Apple chip, macOS 11+
+python scripts/make_offline_kit.py --target linux-x86_64      # Linux with glibc 2.28 or later
 ```
 
-`hatchling` and `editables` are what pip uses to build the package itself. Later, on the same
-operating system and Python version, with no connection:
+It writes `dist/tradesys-offline-TARGET.zip`, which unpacks to one folder, `tradesys-offline/`:
 
-```bash
-python3 -m venv .venv
-.venv/bin/pip install --no-index --find-links wheelhouse -c requirements.lock -e ".[dev,postgres]"
-```
+- the project: every file that git tracks;
+- `wheelhouse/`: each dependency as a wheel for the target (what the engine needs, pytest, the
+  build backend and pip), with the files `PLATFORM` and `PYTHONS` that tell the installer what
+  the kit fits;
+- `wheelhouse/python/`: CPython 3.13 for the target, the `install_only_stripped` build of the
+  python-build-standalone project, unmodified, and pinned in the script by its SHA-256;
+- `START-HERE.txt`, instructions for someone who has never opened a terminal, and `KIT.json`:
+  the commit the kit was built from, its wheels and the checksum of its Python.
+
+A kit is written only if it would install. The builder works out the dependency closure for
+the *target* (its environment markers, wheel tags and Python version, not those of the machine
+the builder runs on), has pip confirm it in a dry run that may use only the kit's wheels, and
+for a Mac reads every compiled file in the wheels and in Python for its chip, its code
+signature and the macOS version it needs. `--python 3.12 3.13` adds wheels for more Python
+versions, and `--no-runtime` leaves Python out, for a computer that has one.
+
+On the target: unzip, then `sh install.sh` in the folder.
+
+**macOS and downloaded files.** macOS marks a downloaded file as quarantined. Archive Utility
+passes the mark on to everything it unpacks, and so does the `tar` of macOS; a marked program
+that Apple has not notarised is refused when it is first run. The Python in a kit is not
+notarised, and neither is any wheel from the package index. So the installer is started as
+`sh install.sh` (a script that is only read is not refused), it compares the Python archive
+with its checksum and unpacks it as `gzip -dc ARCHIVE | tar -xf -` (reading from a pipe, tar
+has no file to take the mark from), and it writes its own copy of `ts`. The effect is that
+macOS is not asked about this Python, which is where a Python installed by Homebrew, pyenv or
+uv stands as well: they download with their own tools, and nothing they unpack is ever marked.
+To have a Python that Apple has checked, take `wheelhouse/python/` out of the kit (or build it
+with `--no-runtime`), install Python 3.13 with the installer from python.org, and then run
+`sh install.sh`. A kit has not been run on a Mac: see section 12.
 
 **The container without a network.** Build the image while online; after that it needs nothing
 from outside. One engine, with its state in a named volume:
@@ -158,8 +218,9 @@ docker exec tradesys tradesys status -c /etc/tradesys/system.yaml
 ```
 
 **Windows.** Use WSL 2 (`wsl --install` in an administrator PowerShell, restart, open Ubuntu,
-check that `python3 --version` says 3.11 or later, then follow the Linux steps inside it), or
-Docker Desktop with the commands above. Neither was tried while building this.
+check that `python3 --version` says 3.11 or later, then `sh install.sh` inside it, or the
+`linux-x86_64` kit), or Docker Desktop with the commands above. Neither was tried while
+building this.
 
 ## 3. Configure
 
@@ -288,8 +349,9 @@ than half of `heartbeat_timeout_s` looks the same and is treated the same.
 The engine itself carries on from where it was. Bars it missed are delivered late by the feed
 and only extend the history: no position is opened on a bar that closed while the machine was
 asleep. The journal simply has no records for that time; its hash chain shows that none are
-missing. To keep a personal computer trading it has to be kept awake (on macOS:
-`caffeinate -i -w PID` with the watchdog's process id, or the Energy settings).
+missing. To keep a personal computer trading it has to be kept awake: on macOS
+`./ts start --awake` (it runs `caffeinate -i -w` on the watchdog, which holds off idle sleep
+but not the sleep of a closed lid), otherwise the energy settings of the system.
 
 ## 6. Operate
 
@@ -566,12 +628,14 @@ connects to that database, so analytics can be down, slow or rebuilt without tou
 
 ## 12. What was and was not verified
 
-Verified while building this (all in one Linux container, Python 3.13):
+Verified while building this (all in one Linux container, x86-64, Python 3.13 unless another
+version is named):
 
 On the final code:
 
 - The automated test-suite, `ruff` and `mypy --strict` (counts in the README). The suite
-  includes the operator cycle of section 8 against a real watchdog and engine process.
+  includes the operator cycle of section 8 against a real watchdog and engine process, and it
+  also passed on Python 3.11, 3.12 and 3.14.
 - The README quick start, verbatim, from a fresh copy and a fresh virtual environment:
   `validate-config`, `gen-data`, `backtest --journal`, `verify-journal`, `walk-forward`, then
   the watchdog with `status`, `kill`, a refused `resume`, `resume --remove-kill-file` and
@@ -581,10 +645,23 @@ On the final code:
   succeeded, a kill-switch drill behaved as section 8 says, `docker stop` ended it with status
   0, and the journal it wrote verified.
 - The PostgreSQL mirror against PostgreSQL 16 (in the test-suite).
-- Section 2C with the network removed (a network namespace with only a loopback interface):
-  the install from `wheelhouse/`, the whole test-suite, the README quick start, and the
-  watchdog with the operator cycle of section 8. The container did that cycle under
-  `docker run --network none`.
+- Section 2C as an offline kit. `scripts/make_offline_kit.py --target linux-x86_64` built the
+  kit. An ordinary user account unpacked it into a folder with a space in its name, with the
+  network removed (a network namespace with only a loopback interface) and the limit on open
+  files at 256, the default of macOS. `sh install.sh` unpacked the kit's Python, built the
+  environment from the kit's wheels and passed its self-check, 11 steps of 11. `./ts test`
+  passed the whole suite. `./ts start`, `kill`, `status`, `resume` and `stop` behaved as
+  section 2C says, the journal verified, and a second install was refused while tradesys ran.
+  The same was done with the temporary folder behind a symbolic link (as on macOS), and with a
+  kit built with `--no-runtime` on each of Python 3.11, 3.12, 3.13 and 3.14.
+- Section 2C without a kit: `sh install.sh` in a fresh copy, installing from the package index.
+- The container under `docker run --network none`: the operator cycle of section 8.
+- A machine that sleeps (section 5). With libfaketime the wall clock of a running watchdog and
+  engine was moved two hours and then eleven hours ahead while the monotonic clock ran on
+  undisturbed. In 8 runs of 8 the watchdog alerted `CLOCK_JUMP` twice and kept its one engine;
+  the journal verified. An engine stopped with SIGSTOP across the jump was declared unhealthy
+  30 seconds after it, killed when it ignored SIGTERM, and restarted. Without the settling
+  time, 5 runs of 8 had restarted a healthy engine.
 
 On an earlier build, before the last round of fixes to the operations code (the packaging,
 the units and the commands used have not changed since):
@@ -614,9 +691,20 @@ Not verified, and to be treated accordingly:
 - **TimescaleDB.** The hypertable statement in `docs/project-structure.md` was not run.
 - **Telegram, Discord, e-mail and webhook delivery** are tested against local fakes, not the
   real services.
-- **macOS and Windows.** Everything ran on Linux. WSL 2 and Docker Desktop are Linux
-  underneath, but neither was tried; the refusal on Windows itself is tested by taking the
-  lock module away, not on Windows.
+- **macOS.** Nothing has run on a Mac. For the `macos-arm64` kit the builder's checks passed:
+  every requirement is met by a wheel that the kit's Python accepts on macOS 11 on an Apple
+  chip, pip agrees in a dry run for that platform, and each of the compiled files in the wheels
+  and in Python is built for that chip, carries a code signature and needs no macOS newer than
+  11. `install.sh` and `./ts` are the files exercised on Linux, there also with what a Mac
+  has in place of the Linux tools: bash 3.2.57 in POSIX mode as `sh`, bsdtar as `tar`, a
+  temporary folder behind a symbolic link and 256 open files. Three things are particular to
+  a Mac and rest on Apple's published behaviour and source, not on a run: that the `tar` of
+  macOS takes the quarantine mark from the archive file it is given, and from nothing when it
+  reads a pipe; that the monotonic clock stands still during sleep, as on Linux; and
+  `caffeinate -i -w` behind `./ts start --awake`. The self-check at the end of `install.sh` is
+  what tells on the Mac itself.
+- **Windows.** WSL 2 and Docker Desktop are Linux underneath, but neither was tried; the
+  refusal on Windows itself is tested by taking the lock module away, not on Windows.
 
 Limitations to keep in mind while operating:
 

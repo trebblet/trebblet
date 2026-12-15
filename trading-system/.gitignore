@@ -20,5 +20,11 @@ config/calendar.yaml
 # generated or downloaded market data and research output
 /data/
 
-# dependencies downloaded for an offline install (docs/deployment.md, section 2C)
+# an installation in this folder (install.sh; docs/deployment.md, section 2C): the wheels
+# and the Python of an offline kit, what was unpacked from them, and the installer's log
 /wheelhouse/
+/.python/
+/.python.new/
+/install.log
+/KIT.json
+/START-HERE.txt
