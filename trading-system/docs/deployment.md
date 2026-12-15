@@ -652,8 +652,9 @@ On the final code:
   environment from the kit's wheels and passed its self-check, 11 steps of 11. `./ts test`
   passed the whole suite. `./ts start`, `kill`, `status`, `resume` and `stop` behaved as
   section 2C says, the journal verified, and a second install was refused while tradesys ran.
-  The same was done with the temporary folder behind a symbolic link (as on macOS), and with a
-  kit built with `--no-runtime` on each of Python 3.11, 3.12, 3.13 and 3.14.
+  The same was done with what a Mac has in place of the Linux tools (bash 3.2.57 in POSIX mode
+  as `sh`, bsdtar as `tar`, the temporary folder behind a symbolic link), and with a kit built
+  with `--no-runtime` on each of Python 3.11, 3.12, 3.13 and 3.14.
 - Section 2C without a kit: `sh install.sh` in a fresh copy, installing from the package index.
 - The container under `docker run --network none`: the operator cycle of section 8.
 - A machine that sleeps (section 5). With libfaketime the wall clock of a running watchdog and

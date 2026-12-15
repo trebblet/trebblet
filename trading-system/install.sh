@@ -95,6 +95,14 @@ case "$here" in
         say "      state files while they are being written can damage them."
         say ""
         ;;
+    "${HOME:-/nonexistent}/Desktop/"* | "${HOME:-/nonexistent}/Documents/"*)
+        if [ "$system" = Darwin ]; then
+            say "NOTE: on many Macs the Desktop and Documents folders are kept in iCloud. If yours are,"
+            say "      move this folder to your home folder and run the installer again: a sync program"
+            say "      that copies the state files while they are being written can damage them."
+            say ""
+        fi
+        ;;
 esac
 
 # ---------------------------------------------------------------------------

@@ -604,6 +604,35 @@ def test_a_folder_in_a_synchronised_location_gets_a_warning(tmp_path: Path) -> N
 
 
 @posix_only
+def test_on_a_mac_the_desktop_and_documents_folders_get_a_note_about_icloud(tmp_path: Path) -> None:
+    home = tmp_path / "Users" / "someone"
+    tools = tmp_path / "tools"
+    # this machine, answering as a Mac with an Apple chip would
+    stub(
+        tools,
+        "uname",
+        'case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) echo "Darwin test arm64" ;; esac\n',
+    )
+    seen = {}
+    for place in ("Documents", "Desktop", "tradesys"):
+        project = home / place / "tradesys-offline"
+        (project / "scripts").mkdir(parents=True)
+        (project / "wheelhouse").mkdir()
+        shutil.copy(ROOT / "install.sh", project / "install.sh")
+        (project / "pyproject.toml").write_text("", encoding="utf-8")
+        (project / "scripts" / "ts.py").write_text("", encoding="utf-8")
+        (project / "wheelhouse" / "PYTHONS").write_text("2.6\n", encoding="ascii")
+        seen[place] = install(project, HOME=str(home), PATH=f"{tools}:/usr/bin:/bin").stdout
+    for place in ("Documents", "Desktop"):
+        assert "the Desktop and Documents folders are kept in iCloud" in seen[place]
+        assert "move this folder to your home folder" in seen[place]
+    assert "iCloud" not in seen["tradesys"]
+    # ... and it is a note for a Mac only
+    elsewhere = install(home / "Documents" / "tradesys-offline", HOME=str(home))
+    assert "iCloud" not in elsewhere.stdout
+
+
+@posix_only
 def test_the_wrapper_points_at_the_installer_until_the_folder_is_installed(folder: Path) -> None:
     wrapper = [str(folder / "ts")] if SH == "sh" else [SH, str(folder / "ts")]
     done = subprocess.run([*wrapper, "status"], capture_output=True, text=True, check=False)
